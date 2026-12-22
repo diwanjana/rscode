@@ -495,6 +495,34 @@ fn text_clicks_select_words_lines_and_everything_and_drags_go_on_by_them(cx: &mu
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// mouseHandler.ts `mouseColumn`: a middle-button drag to the right of every line's end keeps the pointer's
+/// column past the line ends, so each line gets a cursor at its end instead of a selection from clamped columns.
+#[gpui::test]
+fn a_middle_button_drag_past_every_line_end_adds_a_cursor_at_each_end(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("middle-column-past-end", &["a.txt"], cx);
+    let text = "return response()->json([\n    'message' => 'Role deleted successfully',\n    'success' => true,\n]);";
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), text.to_string(), false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let lines = cx.debug_bounds("editor-view-lines").expect("the text area shows");
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    let char_width = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.char_width);
+    let longest = text.lines().map(|line| line.chars().count()).max().unwrap();
+    let x = lines.origin.x + px(char_width * (longest + 8) as f32);
+    let y = |line: f32| lines.origin.y + px(line_height * (line + 0.5));
+    let selections = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selections.clone());
+    cx.simulate_mouse_down(point(x, y(0.)), MouseButton::Middle, gpui::Modifiers::none());
+    cx.simulate_mouse_move(point(x, y(3.)), Some(MouseButton::Middle), gpui::Modifiers::none());
+    let expected: Vec<Selection> = text.lines().enumerate().map(|(line, text)| Selection::caret(Position::new(line, text.chars().count()))).collect();
+    assert_eq!(selections(cx), expected);
+    cx.simulate_mouse_up(point(x, y(3.)), MouseButton::Middle, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[gpui::test]
 fn a_selecting_drag_below_the_editor_scrolls_and_selects_to_the_bottom_line(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = workbench_with("drag-scroll", &["a.txt"], cx);

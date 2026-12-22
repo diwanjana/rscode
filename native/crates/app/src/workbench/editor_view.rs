@@ -2762,7 +2762,7 @@ impl Workbench {
                         }
                         workbench.selecting_text = Some(MouseDown { count: event.click_count, on_gutter: false });
                         workbench.fold_mouse_down = workbench.at_line_end(index, visible).then_some((index, false));
-                        workbench.click_text(index, visible, modifiers, modifiers.shift, event.click_count, cx);
+                        workbench.click_text_at(index, visible, layout_x_at(workbench, event.position.x), modifiers, modifiers.shift, event.click_count, cx);
                         let layout_x = layout_x_at(workbench, event.position.x);
                         if let Some(editor) = workbench.editors.active_mut().filter(|_| event.click_count == 1) {
                             editor.click_past_injections(index, layout_x);
@@ -2787,7 +2787,7 @@ impl Workbench {
                         workbench.selecting_text = Some(MouseDown { count: event.click_count, on_gutter: false });
                         let visible = visible_at(workbench, event.position.x);
                         workbench.fold_mouse_down = workbench.at_line_end(index, visible).then_some((index, false));
-                        workbench.column_select_text(index, visible, event.modifiers.shift, cx);
+                        workbench.column_select_text(index, layout_x_at(workbench, event.position.x), event.modifiers.shift, cx);
                         workbench.show_long_line(index, visible, char_width, cx);
                     }))
                     .on_mouse_up(MouseButton::Left, cx.listener(move |workbench, event: &MouseUpEvent, window, cx| {
@@ -2844,10 +2844,11 @@ impl Workbench {
                             Some(MouseButton::Left) if workbench.text_drag.is_some() => workbench.drag_text(index, visible_at(workbench, event.position.x), event.modifiers.alt, cx),
                             Some(MouseButton::Left) if workbench.selecting_text.is_some() && workbench.drag_scrolling.is_none() => {
                                 let visible = visible_at(workbench, event.position.x);
-                                workbench.drag_select(index, visible, event.modifiers, cx);
+                                let position = workbench.text_position(index, visible);
+                                workbench.drag_select_at(position, layout_x_at(workbench, event.position.x), event.modifiers, true, cx);
                                 workbench.keep_click_at_row_end(view_line, visible);
                             }
-                            Some(MouseButton::Middle) if workbench.selecting_text.is_some() => workbench.column_select_text(index, visible_at(workbench, event.position.x), true, cx),
+                            Some(MouseButton::Middle) if workbench.selecting_text.is_some() => workbench.column_select_text(index, layout_x_at(workbench, event.position.x), true, cx),
                             _ => {}
                         }
                     }));
@@ -3099,8 +3100,14 @@ impl Workbench {
     }
 
     pub(super) fn click_text(&mut self, line: usize, visible: f32, modifiers: gpui::Modifiers, select: bool, click_count: usize, cx: &mut Context<Self>) {
+        self.click_text_at(line, visible, visible, modifiers, select, click_count, cx);
+    }
+
+    /// `click_text` with the pointer's mouse column kept apart from the model position: `visible` is the
+    /// model column nearest the pointer, `mouse_visible` the view column past the line's end too.
+    pub(super) fn click_text_at(&mut self, line: usize, visible: f32, mouse_visible: f32, modifiers: gpui::Modifiers, select: bool, click_count: usize, cx: &mut Context<Self>) {
         let position = self.text_position(line, visible);
-        self.dispatch_mouse(position, visible, modifiers, select, click_count, true, cx);
+        self.dispatch_mouse(position, mouse_visible, modifiers, select, click_count, true, cx);
     }
 
     /// Half of a `suppressMouseDown` view zone: a press there focuses the editor and starts a mouse-down operation at
@@ -3206,7 +3213,8 @@ impl Workbench {
     }
 
     /// The middle button selects a column (`editor.scrollOnMiddleClick` off): from the pointer, or with
-    /// Shift or while dragging from where the last column selection started.
+    /// Shift or while dragging from where the last column selection started. `visible` is the pointer's mouse
+    /// column, past the line's end too.
     fn column_select_text(&mut self, line: usize, visible: f32, extend: bool, cx: &mut Context<Self>) {
         let editor = self.editors.active_mut().expect("text is clickable only with an editor open");
         let before = editor.selections.clone();
