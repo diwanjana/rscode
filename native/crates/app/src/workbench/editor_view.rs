@@ -2,7 +2,7 @@
 //! and the code editor's view parts (margin, current line, word highlights, indent guides, text, cursor,
 //! decorationsOverviewRuler.ts). Sizes are the reference's CSS pixels with editor.fontSize 12 and lineHeight 18.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1550,6 +1550,7 @@ impl Workbench {
         // A code editor of the tab without the focus (code_editors.rs) lays out, scrolls and takes presses as itself.
         let drawn = self.editors.drawn;
         let model_id = editor.model_id;
+        let editor_hitbox = Rc::new(RefCell::new(None::<Hitbox>));
         self.editor_accessibility(div().id(("text-area", editor.model_id as usize)), editor, window)
             .debug_selector(move || format!("text-area-{model_id}"))
             .flex_1()
@@ -1632,7 +1633,8 @@ impl Workbench {
                 workbench.selecting_text = None;
                 workbench.cancel_text_drag(cx);
             }))
-            .child(
+            .child({
+                let inactive_hitbox = editor_hitbox.clone();
                 canvas(
                     move |bounds, window, cx| {
                         // Read when painting: an unfocused cell editor is built before its body sets this frame's height.
@@ -1674,12 +1676,17 @@ impl Workbench {
                         // its own hover (contentHoverController.ts runs per editor).
                         if inactive {
                             let (hovered, id) = (scrolled.clone(), drawn.unwrap_or(model_id));
+                            let editor_hitbox = inactive_hitbox.clone();
                             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                                 if phase != DispatchPhase::Capture || event.pressed_button.is_some() {
                                     return;
                                 }
-                                if !bounds.contains(&event.position) {
-                                    hovered.update(cx, |workbench, cx| workbench.code_editor_mouse_moved(id, None, event, window, cx));
+                                let over = bounds.contains(&event.position) && editor_hitbox.borrow().as_ref().is_some_and(|hitbox| hitbox.is_hovered(window));
+                                if !over {
+                                    hovered.update(cx, |workbench, cx| {
+                                        workbench.code_editor_mouse_moved(id, None, event, window, cx);
+                                        workbench.set_scrollbars_mouse_over((group, id), false, cx);
+                                    });
                                     return;
                                 }
                                 hovered.update(cx, |workbench, cx| {
@@ -1715,8 +1722,8 @@ impl Workbench {
                     },
                 )
                 .absolute()
-                .inset_0(),
-            )
+                .inset_0()
+            })
             .child(
                 shifted()
                     // .view-lines is monaco-mouse-cursor-text; the line numbers, glyph margin and the overview ruler over the
@@ -1805,7 +1812,7 @@ impl Workbench {
             })
             .children(self.editor_inset_elements(editor, metrics.content_left()))
             // Last: its hitbox is over the editor's own children, under a workbench overlay.
-            .child(self.scrollbars_mouse_over_listener((group, model_id), cx).absolute().inset_0())
+            .child(self.scrollbars_mouse_over_listener((group, model_id), editor_hitbox, cx).absolute().inset_0())
     }
 
     /// wordHighlighter.ts: `onDidBlurEditorWidget` stops the highlights once no code editor has the focus,
@@ -2073,10 +2080,14 @@ impl Workbench {
 
     /// editorScrollbar.ts `listenOnDomNode: viewDomNode`: mouseover and mouseleave of the whole editor, minimap, sticky
     /// scroll and scrollbars included; their hitboxes block the text area's `on_hover`.
-    fn scrollbars_mouse_over_listener(&self, editor: (u32, u32), cx: &mut Context<Self>) -> gpui::Canvas<gpui::Hitbox> {
+    fn scrollbars_mouse_over_listener(&self, editor: (u32, u32), hitbox_slot: Rc<RefCell<Option<Hitbox>>>, cx: &mut Context<Self>) -> gpui::Canvas<gpui::Hitbox> {
         let workbench = cx.entity();
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |bounds, window, _| {
+                let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+                *hitbox_slot.borrow_mut() = Some(hitbox.clone());
+                hitbox
+            },
             move |_, hitbox, window, _| {
                 let moved = workbench.clone();
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2247,7 +2258,7 @@ impl Workbench {
             move |_, _, window, _| {
                 let moved = workbench.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture {
+                    if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
                         return;
                     }
                     if moved.read_with(cx, |workbench, _| workbench.pointer_drag_active()) {
