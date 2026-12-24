@@ -696,6 +696,22 @@ impl Workbench {
         grid.add_group(reference, direction, group, sizing);
     }
 
+    /// Whether `group` still exists and has a code editor to receive a press.
+    pub(super) fn group_has_active_code_editor(&self, group: u32) -> bool {
+        if group == self.editors.id {
+            self.editors.active().is_some()
+        } else {
+            self.editors.group(group).is_some() && self.editors.group_active(group).is_some()
+        }
+    }
+
+    /// A press on a group's own scrollbar, minimap or context menu activates that group when it still has an editor.
+    pub(super) fn focus_group_for_press(&mut self, group: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if group != self.editors.id && self.group_has_active_code_editor(group) {
+            self.focus_group(group, window, cx);
+        }
+    }
+
     /// `activateGroup` and the focus of its editor (`IEditorGroup.focus`).
     pub(crate) fn focus_group(&mut self, group: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_group(group);
