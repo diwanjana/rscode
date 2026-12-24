@@ -32,6 +32,7 @@ struct GroupView {
     text_area_left: Rc<Cell<f32>>,
     text_area_bounds: Rc<Cell<Bounds<f32>>>,
     minimap_info: Option<(MinimapLayoutInfo, f64)>,
+    minimap_top: Rc<Cell<f32>>,
 }
 
 /// A tab being dragged (`DraggedEditorIdentifier`): its workbench, group and index, its file, the pointer's offset in
@@ -751,6 +752,7 @@ impl Workbench {
             text_area_left: std::mem::replace(&mut self.text_area_left, view.text_area_left),
             text_area_bounds: std::mem::replace(&mut self.text_area_bounds, view.text_area_bounds),
             minimap_info: std::mem::replace(&mut self.minimap.info, view.minimap_info),
+            minimap_top: std::mem::replace(&mut self.minimap.top, view.minimap_top),
         };
         self.editor_groups.views.insert(previous, leaving);
         self.editors.activate_group(group);

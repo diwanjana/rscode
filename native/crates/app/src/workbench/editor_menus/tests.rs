@@ -1111,7 +1111,8 @@ fn a_quick_right_click_on_a_revealed_horizontal_scrollbar_opens_its_menu(cx: &mu
     cx.simulate_mouse_down(track, MouseButton::Right, gpui::Modifiers::none());
     cx.simulate_mouse_up(track, MouseButton::Right, gpui::Modifiers::none());
     cx.run_until_parked();
-    assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_some()), "the horizontal scrollbar menu opens");
+    let titles = menu_titles(&workbench, cx);
+    assert!(titles.iter().any(|title| title == "Minimap") && titles.iter().any(|title| title == "Render Characters"), "the horizontal scrollbar menu opens: {titles:?}");
     cx.simulate_keystrokes("escape");
     std::fs::remove_dir_all(dir).unwrap();
 }

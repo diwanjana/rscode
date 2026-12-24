@@ -54,8 +54,8 @@ pub(super) struct Minimap {
     lines: RefCell<Option<RenderedLines>>,
     /// Replaced images, dropped from the sprite atlas at the next paint.
     stale: Rc<RefCell<Vec<Arc<RenderImage>>>>,
-    /// Window y of the minimap, recorded at paint, to turn a press into a minimap row.
-    top: Rc<Cell<f32>>,
+    /// Window y of the active group's minimap, recorded at paint, to turn a press into a minimap row.
+    pub(super) top: Rc<Cell<f32>>,
     mouse_over: bool,
     /// `slider-scrolling`: shown for 500ms after the scroll top changes.
     scrolling: Option<Task<()>>,
