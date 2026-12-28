@@ -80,6 +80,8 @@ struct SectionLabel {
 /// `_startSliderDragging`: the pointer's window y at the press, the layout then and the editor's scroll top.
 #[derive(Clone, Copy)]
 struct MinimapDrag {
+    /// The window that accepted the press, the only one whose pointer events advance or end the drag.
+    window_id: gpui::WindowId,
     /// The group and code editor the drag started in.
     group: u32,
     model_id: u32,
@@ -377,7 +379,7 @@ impl Workbench {
                     cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         workbench.focus_group_for_press(group, window, cx);
-                        workbench.start_minimap_drag(group, f32::from(event.position.y), layout, cx);
+                        workbench.start_minimap_drag(group, f32::from(event.position.y), layout, window, cx);
                     }),
                 )
             });
@@ -664,32 +666,43 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn minimap_drag_active(&self) -> bool {
-        self.minimap.drag.is_some()
+    pub(super) fn minimap_drag_active(&self, window_id: gpui::WindowId) -> bool {
+        self.minimap.drag.is_some_and(|drag| drag.window_id == window_id)
     }
 
-    /// The root pointer listener continues the minimap slider drag, if one is active.
-    pub(super) fn minimap_drag_moved(&mut self, pointer: f32, cx: &mut Context<Self>) {
-        let Some(drag) = self.minimap.drag else { return };
+    /// The root pointer listener continues the minimap slider drag, if one is active in its window.
+    pub(super) fn minimap_drag_moved(&mut self, pointer: f32, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        let Some(drag) = self.minimap.drag.filter(|drag| drag.window_id == window_id) else { return };
         self.drag_minimap_slider(drag, pointer, cx);
     }
 
     /// Ends the minimap slider drag on mouse up, wherever the pointer is and whichever editor draws.
-    pub(super) fn finish_minimap_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.minimap.drag.take().is_none() {
+    pub(super) fn finish_minimap_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) -> bool {
+        if !self.minimap.drag.is_some_and(|drag| drag.window_id == window_id) {
             return false;
         }
+        self.minimap.drag = None;
         self.minimap.update_slider(cx.background_executor().now());
         cx.notify();
         true
     }
 
-    fn start_minimap_drag(&mut self, group: u32, pointer: f32, layout: MinimapLayout, cx: &mut Context<Self>) {
+    /// Drop a minimap drag whose window or part went without a pointer release.
+    pub(super) fn cancel_minimap_drag(&mut self, now: Instant) -> bool {
+        if self.minimap.drag.take().is_none() {
+            return false;
+        }
+        self.minimap.update_slider(now);
+        true
+    }
+
+    fn start_minimap_drag(&mut self, group: u32, pointer: f32, layout: MinimapLayout, window: &Window, cx: &mut Context<Self>) {
         if group != self.editors.id && self.editors.group(group).is_none() {
             return;
         }
         let Some((model_id, scroll_top)) = self.editors.group_active(group).map(|(editor, _)| (editor.model_id, editor.scroll.top)) else { return };
-        self.minimap.drag = Some(MinimapDrag { group, model_id, pointer, layout, scroll_top });
+        let window_id = window.window_handle().window_id();
+        self.minimap.drag = Some(MinimapDrag { window_id, group, model_id, pointer, layout, scroll_top });
         self.minimap.update_slider(cx.background_executor().now());
         cx.notify();
     }

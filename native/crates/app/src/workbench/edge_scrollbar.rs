@@ -118,7 +118,7 @@ impl Workbench {
                     self.focus_group(group, window, cx);
                 }
                 if let Some(model_id) = self.editors.active().map(|editor| editor.model_id) {
-                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), cx);
+                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), window, cx);
                 }
             }
             EdgeTarget::DiffOverview(group) => {
@@ -129,14 +129,14 @@ impl Workbench {
                     input.modified_editor.as_ref().map(|editor| editor.model_id).or_else(|| self.editors.model(&input.modified.scheme, &input.modified.path).map(|editor| editor.model_id))
                 });
                 if let Some(model_id) = model_id {
-                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), cx);
+                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), window, cx);
                 }
             }
             EdgeTarget::List(list) => {
                 let scroll_by_page = self.setting("workbench.list.scrollByPage") == json!(true);
                 self.press_list_scrollbar(list, Axis::Vertical, bar, offset, f32::from(y), scroll_by_page, cx);
             }
-            EdgeTarget::Terminal(id) => self.press_terminal_scrollbar(id, offset, f32::from(y), cx),
+            EdgeTarget::Terminal(id) => self.press_terminal_scrollbar(id, offset, f32::from(y), window, cx),
         }
     }
 }

@@ -223,6 +223,7 @@ impl Workbench {
     /// `transferToNewWindow`: a new part with one group in a new window, the editor or the group moved or copied
     /// into it; the window takes the focus.
     fn transfer_to_new_window(&mut self, transfer: Transfer, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.cancel_pointer_drags(cx);
         let source = self.editors.id;
         if matches!(transfer, Transfer::MoveEditor | Transfer::CopyEditor) && self.editors.active().is_none() {
             return;
@@ -366,6 +367,7 @@ impl Workbench {
     /// auxiliaryEditorPart.ts `close` (`doClose(true)`), when the window closes: its editors that would ask before
     /// closing (dirty ones) move to the main part's active group, the others close, and the part goes.
     pub(super) fn close_auxiliary_window(&mut self, part: u32, cx: &mut Context<Self>) {
+        self.cancel_pointer_drags(cx);
         self.cancel_keybinding_repeat();
         if !self.auxiliary_windows.windows.iter().any(|window| window.part == part) {
             return;
@@ -393,6 +395,7 @@ impl Workbench {
     /// The part's last group went (editor_groups.rs `remove_group`): its window closes, as `doRemoveLastGroup`
     /// closes it.
     pub(super) fn close_auxiliary_part(&mut self, part: u32) {
+        self.clear_pointer_drags_without_notify();
         // The active group is in no part (the panel's): the main part's layout takes the fields.
         if self.editor_groups.active_part() == part {
             self.editor_groups.switch_part(MAIN_PART);
@@ -415,6 +418,7 @@ impl Workbench {
 
     /// The main window closes or reloads: its editor windows close with it and keep their state.
     pub(super) fn remove_auxiliary_windows(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pointer_drags(cx);
         self.save_editor_part_state();
         for state in std::mem::take(&mut self.auxiliary_windows.windows) {
             self.auxiliary_windows.closing.extend(state.handle);

@@ -917,8 +917,13 @@ fn a_drag_on_another_groups_scrollbar_scrolls_that_groups_editor(cx: &mut TestAp
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Two split groups with a long file each, the left group focused.
+/// Two split groups with a long file each, the first group focused.
 fn split_long_editors<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext, u32, u32) {
+    split_long_editors_with("workbench.action.splitEditorRight", name, cx)
+}
+
+/// Two groups split by `command`, a long file each, the first group focused.
+fn split_long_editors_with<'a>(command: &str, name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext, u32, u32) {
     let (dir, workbench, cx) = workbench_with(name, &["a.txt"], cx);
     let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
     workbench.update(cx, |workbench, _| {
@@ -930,7 +935,7 @@ fn split_long_editors<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, g
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
         cx.run_until_parked();
     };
-    run("workbench.action.splitEditorRight", cx);
+    run(command, cx);
     workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("b.txt"), true, window, cx));
     cx.run_until_parked();
     workbench.update(cx, |_, cx| cx.notify());
@@ -941,6 +946,28 @@ fn split_long_editors<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, g
     });
     run("workbench.action.focusFirstEditorGroup", cx);
     (dir, workbench, cx, left, right)
+}
+
+/// A minimap track press in a vertically split layout uses the pressed group's own window top, not the last painted
+/// group's.
+#[gpui::test]
+fn a_vertical_split_minimap_track_press_reveals_that_groups_line(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, top, bottom) = split_long_editors_with("workbench.action.splitEditorDown", "minimap-vertical-groups", cx);
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.group_active(top).unwrap().0.model_id);
+    let bounds = cx.debug_bounds(format!("minimap-{model}").leak()).expect("the top minimap draws");
+    workbench.update_in(cx, |workbench, window, cx| workbench.focus_group(bottom, window, cx));
+    cx.run_until_parked();
+    let pointer = point(bounds.center().x, bounds.top() + bounds.size.height * 0.75);
+    cx.simulate_mouse_down(pointer, MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(pointer, MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let (active, top_scroll, bottom_scroll) = workbench.read_with(cx, |workbench, _| {
+        (workbench.editors.id, workbench.editors.group_active(top).unwrap().0.scroll.top, workbench.editors.group_active(bottom).unwrap().0.scroll.top)
+    });
+    assert_eq!(active, top, "the press focuses the top group");
+    assert!(top_scroll > 100., "the 75% press reveals a line far below line 1 in the top group: {top_scroll}");
+    assert_eq!(bottom_scroll, 0., "the bottom group does not scroll");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Dragging a minimap slider or opening its context menu targets the group it belongs to, not the focused group.
@@ -1057,6 +1084,42 @@ fn a_quick_scrollbar_drag_stays_on_its_group(cx: &mut TestAppContext) {
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), left, "the active group stayed left");
     assert_eq!(scroll_top(left, cx), 0., "the left group does not scroll");
     assert!(scroll_top(right, cx) > before, "the drag stayed on the right group");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A scrollbar drag ends when a move arrives without Left (its release was not delivered), and later buttonless
+/// movement does not leave the scrollbar following the pointer.
+#[gpui::test]
+fn a_scrollbar_drag_ends_when_its_left_release_is_unseen(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("scrollbar-wayland-buttons", &["a.txt"], cx);
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), text, false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let (bounds, viewport, bar) = workbench.read_with(cx, |workbench, _| {
+        let viewport = workbench.editors.viewport;
+        let editor = workbench.editors.active().unwrap();
+        (workbench.text_area_bounds.get(), viewport, editor.vertical_scrollbar(viewport))
+    });
+    let x = px(bounds.right() - viewport.vertical_scrollbar_width / 2.);
+    let start = point(x, px(bounds.top()) + px(bar.slider_position + bar.slider_size / 2.));
+    cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let scroll_top = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.top);
+    cx.simulate_mouse_move(point(x, start.y + px(40.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    let left_top = scroll_top(cx);
+    assert!(left_top > 0., "the left-button move scrolls");
+    cx.simulate_mouse_move(point(x, start.y + px(80.)), None, gpui::Modifiers::none());
+    assert_eq!(scroll_top(cx), left_top, "a move without Left does not move the scrollbar");
+    cx.simulate_mouse_move(point(x, start.y + px(120.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    assert_eq!(scroll_top(cx), left_top, "the move without Left ended the drag, so a later Left move does not resume it");
+    cx.simulate_mouse_up(point(x, start.y + px(120.)), MouseButton::Left, gpui::Modifiers::none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

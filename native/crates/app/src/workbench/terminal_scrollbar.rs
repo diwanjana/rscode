@@ -12,6 +12,8 @@ use ghostty_vt::Scroll;
 
 #[derive(Clone, Copy)]
 pub(super) struct TerminalSliderDrag {
+    /// The window that accepted the press, the only one whose pointer events advance or end the drag.
+    window_id: gpui::WindowId,
     id: u32,
     /// The pointer's window y at the press, and the scrollbar then.
     pointer: f32,
@@ -51,14 +53,15 @@ impl Workbench {
 
     /// abstractScrollbar.ts `_handlePointerDown`: off the slider the track centers the slider on the pointer, then
     /// the slider follows the pointer.
-    pub(super) fn press_terminal_scrollbar(&mut self, id: u32, offset: f32, pointer: f32, cx: &mut Context<Self>) {
+    pub(super) fn press_terminal_scrollbar(&mut self, id: u32, offset: f32, pointer: f32, window: &Window, cx: &mut Context<Self>) {
         let Some(bar) = self.terminal_scrollbar_state(id) else { return };
         self.terminal_view.cancel_smooth_scroll(id);
         if !(bar.slider_position..bar.slider_position + bar.slider_size).contains(&offset) {
             self.scroll_terminal_to(id, bar.position_at(offset));
         }
         let state = self.terminal_scrollbar_state(id).expect("read above");
-        self.terminal_view.scrollbar_drag = Some(TerminalSliderDrag { id, pointer, state });
+        let window_id = window.window_handle().window_id();
+        self.terminal_view.scrollbar_drag = Some(TerminalSliderDrag { window_id, id, pointer, state });
         cx.notify();
     }
 
@@ -103,16 +106,18 @@ fn paint_terminal_scrollbar(workbench: Entity<Workbench>, id: u32, bounds: Bound
     workbench.update(cx, |workbench, _| workbench.note_edge_track(EdgeTarget::Terminal(id), edge));
     // Read when the event comes: a quick click can release before the frame that would see its drag.
     let moved = workbench.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        let Some(drag) = moved.read(cx).terminal_view.scrollbar_drag.filter(|drag| drag.id == id && phase == DispatchPhase::Bubble) else { return };
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+        let window_id = window.window_handle().window_id();
+        let Some(drag) = moved.read(cx).terminal_view.scrollbar_drag.filter(|drag| drag.id == id && drag.window_id == window_id && phase == DispatchPhase::Bubble) else { return };
         moved.update(cx, |workbench, cx| match event.pressed_button {
             Some(MouseButton::Left) => workbench.drag_terminal_slider(drag, f32::from(event.position.y), cx),
             _ => workbench.end_terminal_slider_drag(cx),
         });
     });
     let released = workbench.clone();
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && released.read(cx).terminal_view.scrollbar_drag.is_some_and(|drag| drag.id == id) {
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        let window_id = window.window_handle().window_id();
+        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && released.read(cx).terminal_view.scrollbar_drag.is_some_and(|drag| drag.id == id && drag.window_id == window_id) {
             released.update(cx, |workbench, cx| workbench.end_terminal_slider_drag(cx));
         }
     });
@@ -148,6 +153,6 @@ fn paint_terminal_scrollbar(workbench: Entity<Workbench>, id: u32, bounds: Bound
         }
         cx.stop_propagation();
         let offset = f32::from(event.position.y - track.top());
-        workbench.update(cx, |workbench, cx| workbench.press_terminal_scrollbar(id, offset, f32::from(event.position.y), cx));
+        workbench.update(cx, |workbench, cx| workbench.press_terminal_scrollbar(id, offset, f32::from(event.position.y), window, cx));
     });
 }

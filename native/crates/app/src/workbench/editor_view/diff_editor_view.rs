@@ -1120,7 +1120,7 @@ impl Workbench {
                                 if group != workbench.editors.id {
                                     workbench.focus_group(group, window, cx);
                                 }
-                                workbench.press_scrollbar(modified_id, gpui::Axis::Vertical, f32::from(event.position.y - bounds.top()), f32::from(event.position.y), cx);
+                                workbench.press_scrollbar(modified_id, gpui::Axis::Vertical, f32::from(event.position.y - bounds.top()), f32::from(event.position.y), window, cx);
                             });
                         });
                         let height = f32::from(bounds.size.height);

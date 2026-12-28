@@ -2284,7 +2284,7 @@ impl Workbench {
                         // The track's blocking hitbox keeps the group body's focus guard from seeing this press.
                         workbench.focus_group_for_press(group, window, cx);
                         workbench.focus_code_editor(model_id, window, cx);
-                        workbench.press_scrollbar(model_id, axis, offset, pointer, cx);
+                        workbench.press_scrollbar(model_id, axis, offset, pointer, window, cx);
                         true
                     });
                     if consumed {
@@ -2303,50 +2303,85 @@ impl Workbench {
             |_, _, _| {},
             move |_, _, window, _| {
                 let moved = workbench.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                    if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
-                    if moved.read_with(cx, |workbench, _| workbench.pointer_drag_active()) {
+                    let window_id = window.window_handle().window_id();
+                    if moved.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)) {
                         let position = event.position;
-                        moved.update(cx, |workbench, cx| workbench.pointer_drag_moved(position, cx));
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            moved.update(cx, |workbench, cx| workbench.pointer_drag_moved(position, window_id, cx));
+                        } else {
+                            moved.update(cx, |workbench, cx| workbench.finish_pointer_drag(window_id, cx));
+                        }
                     }
                 });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
-                    if workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active()) {
-                        workbench.update(cx, |workbench, cx| workbench.finish_pointer_drag(cx));
+                    let window_id = window.window_handle().window_id();
+                    if workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)) {
+                        workbench.update(cx, |workbench, cx| workbench.finish_pointer_drag(window_id, cx));
                     }
                 });
             },
         )
     }
 
-    fn pointer_drag_active(&self) -> bool {
-        self.scrollbars.drag.is_some() || self.minimap_drag_active()
+    fn pointer_drag_active(&self, window_id: gpui::WindowId) -> bool {
+        self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) || self.minimap_drag_active(window_id)
     }
 
-    fn pointer_drag_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if let Some(drag) = self.scrollbars.drag {
+    fn pointer_drag_moved(&mut self, position: Point<Pixels>, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        if let Some(drag) = self.scrollbars.drag.filter(|drag| drag.window_id == window_id) {
             let along = if drag.axis == Axis::Vertical { position.y } else { position.x };
             self.drag_slider(drag, f32::from(along), cx);
         } else {
-            self.minimap_drag_moved(f32::from(position.y), cx);
+            self.minimap_drag_moved(f32::from(position.y), window_id, cx);
         }
     }
 
-    fn finish_pointer_drag(&mut self, cx: &mut Context<Self>) {
-        if self.scrollbars.drag.take().is_some() {
+    fn finish_pointer_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        if self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) {
+            self.scrollbars.drag = None;
             self.hide_scrollbars(cx);
         }
-        self.finish_minimap_drag(cx);
+        self.finish_minimap_drag(window_id, cx);
+    }
+
+    /// Start a new gesture after a window or part moved: an active drag cannot span the move's old window and group.
+    pub(super) fn cancel_pointer_drags(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let scrollbar = self.scrollbars.drag.take().is_some();
+        let minimap = self.cancel_minimap_drag(now);
+        let terminal = self.terminal_view.scrollbar_drag.take().is_some();
+        if scrollbar {
+            self.hide_scrollbars(cx);
+        }
+        if scrollbar || minimap || terminal {
+            cx.notify();
+        }
+    }
+
+    /// The `close_auxiliary_part` path has no context; end the same drag transitions without notifying.
+    pub(super) fn clear_pointer_drags_without_notify(&mut self) -> bool {
+        let now = Instant::now();
+        let scrollbar = self.scrollbars.drag.take().is_some();
+        if scrollbar {
+            self.scrollbars.hide_timer = None;
+            self.scrollbars.set_shown(false, now);
+        }
+        let minimap = self.cancel_minimap_drag(now);
+        let terminal = self.terminal_view.scrollbar_drag.take().is_some();
+        scrollbar || minimap || terminal
     }
 
     /// A press on a track: outside the slider it jumps to center the slider there, then a drag starts.
-    pub(super) fn press_scrollbar(&mut self, model_id: u32, axis: Axis, offset: f32, pointer: f32, cx: &mut Context<Self>) {
+    pub(super) fn press_scrollbar(&mut self, model_id: u32, axis: Axis, offset: f32, pointer: f32, window: &Window, cx: &mut Context<Self>) {
         let group = self.editors.id;
+        let window_id = window.window_handle().window_id();
         let viewport = self.code_editor_viewport(model_id);
         let Some(editor) = self.editors.code_editor_mut(model_id) else { return };
         let bar = scrollbar(editor, axis, viewport);
@@ -2355,7 +2390,7 @@ impl Workbench {
             set_axis_scroll(editor, axis, bar.position_at(offset), viewport);
         }
         let state = scrollbar(editor, axis, viewport);
-        self.scrollbars.drag = Some(SliderDrag { group, model_id, axis, pointer, state });
+        self.scrollbars.drag = Some(SliderDrag { window_id, group, model_id, axis, pointer, state });
         self.editor_scrolled(cx);
     }
 
@@ -4248,6 +4283,8 @@ pub(super) fn ease(x: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 struct SliderDrag {
+    /// The window that accepted the press, the only one whose pointer events advance or end the drag.
+    window_id: gpui::WindowId,
     /// The group and code editor the drag started in.
     group: u32,
     model_id: u32,
