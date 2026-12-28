@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use exthost::scan::scan_extension;
-use gpui::{AnyWindowHandle, TestAppContext, VisualTestContext};
+use gpui::{AnyWindowHandle, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 
 use super::super::editor_groups::MAIN_PART;
 use crate::host_sync::HostSync;
@@ -46,6 +46,52 @@ fn workbench_with_settings<'a>(name: &str, files: &[&str], settings_json: &str, 
 fn run(workbench: &gpui::Entity<Workbench>, command: &str, cx: &mut VisualTestContext) {
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, vec![], window, cx)));
     cx.run_until_parked();
+}
+
+/// A 300-line buffer in the active editor, long enough to scroll and drag its scrollbar or minimap slider.
+fn long_editor(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) {
+    workbench.update(cx, |workbench, _| {
+        let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+        let edit = (crate::editor::Position::new(0, 0), crate::editor::Position::new(0, 11), text, false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+fn window_id(cx: &mut VisualTestContext) -> gpui::WindowId {
+    cx.update(|window, _| window.window_handle().window_id())
+}
+
+/// Presses the vertical scrollbar slider in `group` and moves it down 40px with Left still held.
+fn start_scrollbar_drag(workbench: &gpui::Entity<Workbench>, group: u32, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    let (model, viewport, bar) = workbench.read_with(cx, |workbench, _| {
+        let (editor, viewport) = workbench.editors.group_active(group).expect("the group has an editor");
+        (editor.model_id, viewport, editor.vertical_scrollbar(viewport))
+    });
+    let bounds = cx.debug_bounds(format!("text-area-{model}").leak()).expect("the editor draws");
+    let x = bounds.right() - px(viewport.vertical_scrollbar_width / 2.);
+    let start = point(x, bounds.top() + px(bar.slider_position + bar.slider_size / 2.));
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let end = point(start.x, start.y + px(40.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    end
+}
+
+/// Presses the minimap slider in `group`.
+fn start_minimap_drag(workbench: &gpui::Entity<Workbench>, group: u32, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.group_active(group).expect("the group has an editor").0.model_id);
+    let slider = cx.debug_bounds(format!("minimap-slider-{model}").leak()).expect("the minimap slider draws");
+    let start = slider.center();
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    start
 }
 
 /// Each part's groups with their tab names, the main part first.
@@ -300,4 +346,119 @@ fn a_compact_editor_window_has_a_compact_title_bar(cx: &mut TestAppContext) {
     // Read in the main window by its handle: `update_in` runs in the window that drew the workbench last, which is
     // the editor window now.
     assert_eq!(title_bar_in(main, cx), (Some(serde_json::json!(false)), true));
+}
+
+/// Moving the dragged editor to a new window ends the drag it left behind.
+#[gpui::test]
+fn moving_an_editor_to_a_new_window_cancels_its_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("move-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    let group = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+    start_scrollbar_drag(&workbench, group, cx);
+    let main_window = window_id(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "the drag is active before the move");
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "moving the dragged editor ends its drag");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Copying an editor opens it elsewhere; the original editor's drag in the source window stays active.
+#[gpui::test]
+fn copying_an_editor_to_a_new_window_keeps_the_original_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("copy-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    let group = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+    let end = start_scrollbar_drag(&workbench, group, cx);
+    let main_window = window_id(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "the drag is active before the copy");
+    run(&workbench, "workbench.action.copyEditorToNewWindow", cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "copying leaves the original editor's drag active");
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Closing a window that does not own the active drag leaves a surviving editor's drag active.
+#[gpui::test]
+fn closing_another_window_or_part_keeps_the_main_editors_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("close-other-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    let group = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+    let end = start_scrollbar_drag(&workbench, group, cx);
+    let main_window = window_id(cx);
+    run(&workbench, "workbench.action.newEmptyEditorWindow", cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "opening an empty window keeps the drag");
+    workbench.update(cx, |workbench, cx| workbench.close_auxiliary_window(part, cx));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "closing another window keeps the drag");
+
+    run(&workbench, "workbench.action.newEmptyEditorWindow", cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    let empty_group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
+    workbench.update(cx, |workbench, cx| workbench.remove_group(empty_group, cx));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "closing an auxiliary part keeps the drag");
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "the release ends the surviving drag");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Closing an editor window cancels the scrollbar drag in that window.
+#[gpui::test]
+fn closing_an_editor_window_cancels_its_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("close-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    let group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
+    {
+        let mut window_cx = VisualTestContext::from_window(handle, cx);
+        window_cx.run_until_parked();
+        start_scrollbar_drag(&workbench, group, &mut window_cx);
+        assert!(workbench.read_with(&mut window_cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())), "the drag is active in the editor window");
+    }
+    workbench.update(cx, |workbench, cx| workbench.close_auxiliary_window(part, cx));
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())), "closing the window ends its drag");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Closing the last group of an editor window (the `close_auxiliary_part` path) cancels its minimap drag.
+#[gpui::test]
+fn closing_an_editor_windows_last_group_cancels_its_minimap_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("close-part-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    let group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
+    {
+        let mut window_cx = VisualTestContext::from_window(handle, cx);
+        window_cx.run_until_parked();
+        start_minimap_drag(&workbench, group, &mut window_cx);
+        assert!(workbench.read_with(&mut window_cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())), "the minimap drag is active in the editor window");
+    }
+    workbench.update(cx, |workbench, cx| workbench.remove_group(group, cx));
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())), "removing the last group ends the minimap drag");
+    assert_eq!(cx.windows().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Removing the auxiliary windows (main window closing or reloading) ends every drag.
+#[gpui::test]
+fn removing_auxiliary_windows_cancels_the_main_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("remove-windows-drag", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    let group = workbench.read_with(cx, |workbench, _| workbench.editors.id);
+    start_scrollbar_drag(&workbench, group, cx);
+    let main_window = window_id(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "the drag is active before removal");
+    workbench.update(cx, |workbench, cx| workbench.remove_auxiliary_windows(cx));
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main_window)), "removing the auxiliary windows ends the drag");
+    std::fs::remove_dir_all(dir).unwrap();
 }

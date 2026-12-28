@@ -1142,6 +1142,73 @@ fn the_terminal_scrollbar_drags_and_takes_track_presses(cx: &mut gpui::TestAppCo
     assert_eq!(viewport_y(&workbench, id, cx), workbench.read_with(cx, |workbench, _| workbench.terminal_view.instance(id).unwrap().term.history_size()), "the release ended the drag");
 }
 
+/// The terminal scrollbar drag accepts moves and release only from the window that accepted the press.
+#[gpui::test]
+fn a_terminal_scrollbar_drag_ignores_another_windows_events(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point};
+    let (workbench, id, cx) = terminal_with_output_at_the_right_edge(cx);
+    let (track, slider) = scrollbar_bounds(&workbench, id, cx);
+    let x = track.center().x;
+    let start = point(x, slider.center().y);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let before = viewport_y(&workbench, id, cx);
+    let main = cx.update(|window, _| window.window_handle().window_id());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "the terminal drag is active in the main window");
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.newEmptyEditorWindow", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    let aux = cx.windows().into_iter().find(|handle| handle.window_id() != main).expect("the empty editor window opened");
+    {
+        let mut aux_cx = VisualTestContext::from_window(aux, cx);
+        aux_cx.simulate_mouse_move(point(px(50.), px(50.)), Some(MouseButton::Left), Modifiers::none());
+        aux_cx.simulate_mouse_up(point(px(50.), px(50.)), MouseButton::Left, Modifiers::none());
+        aux_cx.run_until_parked();
+    }
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "another window's events leave the drag active");
+    assert_eq!(viewport_y(&workbench, id, cx), before, "another window's move does not scroll the terminal");
+    cx.simulate_mouse_move(point(x, slider.center().y + px(40.)), Some(MouseButton::Left), Modifiers::none());
+    let moved = viewport_y(&workbench, id, cx);
+    assert!(moved > before, "the originating window's move drags the terminal scrollbar");
+    cx.simulate_mouse_up(point(x, slider.center().y + px(40.)), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "the originating window's release ends the drag");
+}
+
+/// Moving a terminal editor to the panel changes its window/view; the old scrollbar drag is cleared.
+#[gpui::test]
+fn moving_a_terminal_editor_to_the_panel_cancels_its_scrollbar_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point};
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    let id = workbench.read_with(cx, |workbench, _| workbench.terminal_view.group_instances()[0][0]);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.terminal.moveToEditor", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let output: String = (0..200).map(|line| format!("Line {line}\r\n")).collect();
+        workbench.terminal_data(id, output.as_bytes(), window, cx);
+        workbench.terminal_view.instance_mut(id).unwrap().scroll(ghostty_vt::Scroll::Top);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (track, slider) = scrollbar_bounds(&workbench, id, cx);
+    let x = track.center().x;
+    let start = point(x, slider.center().y);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let main = cx.update(|window, _| window.window_handle().window_id());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(main)), "the terminal editor's scrollbar drag is active");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_command("workbench.action.terminal.moveToTerminalPanel", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.scrollbar_drag.is_none()), "moving the terminal to the panel clears its drag");
+    cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+}
+
 /// GPUI on Linux names a dead key composition after the composed keysym ("aacute"), a name with no key code, which the
 /// dispatch took for a lone modifier and dropped. xterm.js types its character from the keypress, as it does any
 /// printable key.

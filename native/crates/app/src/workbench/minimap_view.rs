@@ -687,6 +687,16 @@ impl Workbench {
         true
     }
 
+    /// Ends only a minimap drag owned by `group`; a drag in a surviving group stays active.
+    pub(super) fn cancel_minimap_drag_for_group(&mut self, group: u32, now: Instant) -> bool {
+        if !self.minimap.drag.is_some_and(|drag| drag.group == group) {
+            return false;
+        }
+        self.minimap.drag = None;
+        self.minimap.update_slider(now);
+        true
+    }
+
     /// Drop a minimap drag whose window or part went without a pointer release.
     pub(super) fn cancel_minimap_drag(&mut self, now: Instant) -> bool {
         if self.minimap.drag.take().is_none() {
@@ -716,6 +726,8 @@ impl Workbench {
         };
         if !handled {
             self.minimap.drag = None;
+            self.minimap.update_slider(cx.background_executor().now());
+            cx.notify();
         }
     }
 

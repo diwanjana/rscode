@@ -1035,6 +1035,47 @@ fn a_minimap_and_context_menu_target_their_own_group(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A new left press on a minimap slider replaces a scrollbar drag whose release the window missed, so the new gesture
+/// moves and has pointer priority.
+#[gpui::test]
+fn a_new_minimap_press_replaces_an_unfinished_scrollbar_drag(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("minimap-replaces-drag", &["a.txt"], cx);
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), text, false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let (bounds, viewport, bar) = workbench.read_with(cx, |workbench, _| {
+        let viewport = workbench.editors.viewport;
+        let editor = workbench.editors.active().unwrap();
+        (workbench.text_area_bounds.get(), viewport, editor.vertical_scrollbar(viewport))
+    });
+    let x = px(bounds.right() - viewport.vertical_scrollbar_width / 2.);
+    let start = point(x, px(bounds.top()) + px(bar.slider_position + bar.slider_size / 2.));
+    cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let window_id = cx.update(|window, _| window.window_handle().window_id());
+    cx.simulate_mouse_move(point(x, start.y + px(40.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    // macOS can translate a Control-modified left release to Right; the scrollbar drag stays recorded.
+    cx.simulate_mouse_up(point(x, start.y + px(40.)), MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.scrollbar_drag_active()), "the release the root missed leaves the scrollbar drag active");
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id);
+    let slider = cx.debug_bounds(format!("minimap-slider-{model}").leak()).expect("the minimap slider draws");
+    cx.simulate_mouse_down(slider.center(), MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.scrollbar_drag_active()), "the new press ends the stale scrollbar drag");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.minimap_drag_active(window_id)), "the minimap drag starts");
+    cx.simulate_mouse_up(slider.center(), MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A quick drag without a frame between press and release scrolls the starting group, and a drag stays pinned to it
 /// even if the active group changes mid-drag.
 #[gpui::test]
@@ -1111,15 +1152,51 @@ fn a_scrollbar_drag_ends_when_its_left_release_is_unseen(cx: &mut TestAppContext
     cx.run_until_parked();
     cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
+    let window_id = cx.update(|window, _| window.window_handle().window_id());
     let scroll_top = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.top);
     cx.simulate_mouse_move(point(x, start.y + px(40.)), Some(MouseButton::Left), gpui::Modifiers::none());
     let left_top = scroll_top(cx);
     assert!(left_top > 0., "the left-button move scrolls");
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)), "the press started a scrollbar drag");
     cx.simulate_mouse_move(point(x, start.y + px(80.)), None, gpui::Modifiers::none());
     assert_eq!(scroll_top(cx), left_top, "a move without Left does not move the scrollbar");
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)), "the move without Left ended the drag");
     cx.simulate_mouse_move(point(x, start.y + px(120.)), Some(MouseButton::Left), gpui::Modifiers::none());
     assert_eq!(scroll_top(cx), left_top, "the move without Left ended the drag, so a later Left move does not resume it");
     cx.simulate_mouse_up(point(x, start.y + px(120.)), MouseButton::Left, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A minimap slider drag ends when a move arrives without Left, and a later Left move does not resume it.
+#[gpui::test]
+fn a_minimap_drag_ends_when_its_left_release_is_unseen(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("minimap-wayland-buttons", &["a.txt"], cx);
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    workbench.update(cx, |workbench, _| {
+        let edit = (Position::new(0, 0), Position::new(1, 11), text, false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id);
+    let slider = cx.debug_bounds(format!("minimap-slider-{model}").leak()).expect("the minimap slider draws");
+    let start = slider.center();
+    cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let window_id = cx.update(|window, _| window.window_handle().window_id());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)), "the press starts a minimap drag");
+    let scroll_top = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.top);
+    cx.simulate_mouse_move(point(start.x, start.y + px(80.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    let moved = scroll_top(cx);
+    assert!(moved > 0., "the left-button move drags the minimap slider");
+    cx.simulate_mouse_move(point(start.x, start.y + px(120.)), None, gpui::Modifiers::none());
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window_id)), "a move without Left ends the minimap drag");
+    cx.simulate_mouse_move(point(start.x, start.y + px(160.)), Some(MouseButton::Left), gpui::Modifiers::none());
+    assert_eq!(scroll_top(cx), moved, "the ended minimap drag does not resume on a later Left move");
+    cx.simulate_mouse_up(point(start.x, start.y + px(160.)), MouseButton::Left, gpui::Modifiers::none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

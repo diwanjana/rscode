@@ -614,7 +614,7 @@ impl Workbench {
                 _ => true,
             };
             if empty && removable {
-                self.remove_group(group);
+                self.remove_group(group, cx);
             }
         }
         self.focus_group(self.editors.id, window, cx);
@@ -814,7 +814,7 @@ impl Workbench {
         let editor = self.editors.take_editor(index);
         self.activate_group(target);
         self.insert_moved_editor(editor);
-        self.close_group_if_empty(source);
+        self.close_group_if_empty(source, cx);
         self.focus_group(target, window, cx);
     }
 
@@ -832,7 +832,7 @@ impl Workbench {
                 }
             });
         });
-        self.remove_group(source);
+        self.remove_group(source, cx);
         self.focus_group(target, window, cx);
     }
 
@@ -851,12 +851,12 @@ impl Workbench {
         if has_editors {
             return self.merge_group(group, next, window, cx);
         }
-        self.remove_group(group);
+        self.remove_group(group, cx);
         self.focus_group(self.editors.id, window, cx);
     }
 
     /// editorGroupView.ts `doCloseEditor`: the last editor of a group closed with `workbench.editor.closeEmptyGroups`.
-    pub(super) fn close_group_if_empty(&mut self, group: u32) {
+    pub(super) fn close_group_if_empty(&mut self, group: u32, cx: &mut Context<Self>) {
         let empty = if group == self.editors.id { self.editors.editors.is_empty() } else { self.editors.group(group).is_some_and(|state| state.editors.is_empty()) };
         // The main part keeps its last group; an auxiliary part's last group goes with its window
         // (auxiliaryEditorPart.ts `removeGroup`).
@@ -867,17 +867,18 @@ impl Workbench {
         };
         // The modal part enforces `closeEmptyGroups`: its group goes with its last editor.
         if empty && (group == MODAL_GROUP || removable && self.setting("workbench.editor.closeEmptyGroups") != json!(false)) {
-            self.remove_group(group);
+            self.remove_group(group, cx);
         }
     }
 
     /// `removeGroup`: the group's editors close; the most recent other group becomes active when it was.
-    pub(super) fn remove_group(&mut self, group: u32) {
+    pub(super) fn remove_group(&mut self, group: u32, cx: &mut Context<Self>) {
         let part = self.part_of_group(group);
         if group == self.editors.id {
             let next = self.editors.group_ids_mru()[1];
             self.activate_group(next);
         }
+        self.cancel_pointer_drags_for_group(group, cx);
         self.editors.remove_group(group);
         self.editor_groups.views.remove(&group);
         self.remove_from_navigation(|entry| entry.group == group);
@@ -1604,7 +1605,7 @@ impl Workbench {
                     workbench.editors.move_editor(from, index);
                 }
             });
-            self.close_group_if_empty(dragged.group);
+            self.close_group_if_empty(dragged.group, cx);
         }
         self.focus_group(target, window, cx);
     }

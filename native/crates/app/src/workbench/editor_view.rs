@@ -2302,6 +2302,13 @@ impl Workbench {
         canvas(
             |_, _, _| {},
             move |_, _, window, _| {
+                // A new left press is a new gesture: a drag whose release the window missed must not keep pointer priority.
+                let pressed = workbench.clone();
+                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        pressed.update(cx, |workbench, cx| workbench.cancel_pointer_drags(cx));
+                    }
+                });
                 let moved = workbench.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
@@ -2330,16 +2337,23 @@ impl Workbench {
         )
     }
 
-    fn pointer_drag_active(&self, window_id: gpui::WindowId) -> bool {
-        self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) || self.minimap_drag_active(window_id)
+    pub(super) fn pointer_drag_active(&self, window_id: gpui::WindowId) -> bool {
+        self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) || self.minimap_drag_active(window_id) || self.terminal_drag_active(window_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scrollbar_drag_active(&self) -> bool {
+        self.scrollbars.drag.is_some()
     }
 
     fn pointer_drag_moved(&mut self, position: Point<Pixels>, window_id: gpui::WindowId, cx: &mut Context<Self>) {
         if let Some(drag) = self.scrollbars.drag.filter(|drag| drag.window_id == window_id) {
             let along = if drag.axis == Axis::Vertical { position.y } else { position.x };
             self.drag_slider(drag, f32::from(along), cx);
-        } else {
+        } else if self.minimap_drag_active(window_id) {
             self.minimap_drag_moved(f32::from(position.y), window_id, cx);
+        } else {
+            self.terminal_drag_moved(f32::from(position.y), window_id, cx);
         }
     }
 
@@ -2347,8 +2361,11 @@ impl Workbench {
         if self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) {
             self.scrollbars.drag = None;
             self.hide_scrollbars(cx);
+            // The slider was painted active: repaint it in its hover or idle color even if the pointer stayed over the editor.
+            self.notify_editor_view(cx);
         }
         self.finish_minimap_drag(window_id, cx);
+        self.finish_terminal_drag(window_id, cx);
     }
 
     /// Start a new gesture after a window or part moved: an active drag cannot span the move's old window and group.
@@ -2365,17 +2382,22 @@ impl Workbench {
         }
     }
 
-    /// The `close_auxiliary_part` path has no context; end the same drag transitions without notifying.
-    pub(super) fn clear_pointer_drags_without_notify(&mut self) -> bool {
-        let now = Instant::now();
-        let scrollbar = self.scrollbars.drag.take().is_some();
+    /// Ends only drags owned by `group` and its terminal editors; a drag in a surviving group stays active.
+    pub(super) fn cancel_pointer_drags_for_group(&mut self, group: u32, cx: &mut Context<Self>) {
+        let terminals: Vec<u32> = self.editors.group_tabs(group).0.iter().filter_map(super::terminal_editor::terminal_editor_id).collect();
+        let now = cx.background_executor().now();
+        let scrollbar = self.scrollbars.drag.is_some_and(|drag| drag.group == group);
         if scrollbar {
-            self.scrollbars.hide_timer = None;
-            self.scrollbars.set_shown(false, now);
+            self.scrollbars.drag = None;
         }
-        let minimap = self.cancel_minimap_drag(now);
-        let terminal = self.terminal_view.scrollbar_drag.take().is_some();
-        scrollbar || minimap || terminal
+        let minimap = self.cancel_minimap_drag_for_group(group, now);
+        let terminal = self.cancel_terminal_scrollbar_drags_in(&terminals);
+        if scrollbar {
+            self.hide_scrollbars(cx);
+        }
+        if scrollbar || minimap || terminal {
+            self.notify_editor_view(cx);
+        }
     }
 
     /// A press on a track: outside the slider it jumps to center the slider there, then a drag starts.
@@ -2403,6 +2425,8 @@ impl Workbench {
         };
         if !handled {
             self.scrollbars.drag = None;
+            self.hide_scrollbars(cx);
+            self.notify_editor_view(cx);
         }
     }
 

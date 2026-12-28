@@ -223,10 +223,13 @@ impl Workbench {
     /// `transferToNewWindow`: a new part with one group in a new window, the editor or the group moved or copied
     /// into it; the window takes the focus.
     fn transfer_to_new_window(&mut self, transfer: Transfer, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        self.cancel_pointer_drags(cx);
         let source = self.editors.id;
         if matches!(transfer, Transfer::MoveEditor | Transfer::CopyEditor) && self.editors.active().is_none() {
             return;
+        }
+        // Copying or opening an empty window leaves the source editors where they are; only a move ends their drags.
+        if matches!(transfer, Transfer::MoveEditor | Transfer::MoveGroup) {
+            self.cancel_pointer_drags_for_group(source, cx);
         }
         let copies: Vec<_> = match transfer {
             Transfer::CopyEditor => self.copy_active_editor().into_iter().collect(),
@@ -254,11 +257,11 @@ impl Workbench {
         // `mergeGroup` removes the moved group unless it is its part's last.
         let several = self.part_of_group(source).is_some_and(|part| self.part_groups(part).len() > 1);
         if transfer == Transfer::MoveGroup && several {
-            self.remove_group(source);
+            self.remove_group(source, cx);
         }
         let empty = self.editors.editors.is_empty();
         self.auxiliary_windows.windows.last_mut().expect("created above").focus_scrolled = empty;
-        self.close_group_if_empty(source);
+        self.close_group_if_empty(source, cx);
         self.editors_changed(cx);
         self.resolve_custom_editors(cx);
     }
@@ -367,7 +370,6 @@ impl Workbench {
     /// auxiliaryEditorPart.ts `close` (`doClose(true)`), when the window closes: its editors that would ask before
     /// closing (dirty ones) move to the main part's active group, the others close, and the part goes.
     pub(super) fn close_auxiliary_window(&mut self, part: u32, cx: &mut Context<Self>) {
-        self.cancel_pointer_drags(cx);
         self.cancel_keybinding_repeat();
         if !self.auxiliary_windows.windows.iter().any(|window| window.part == part) {
             return;
@@ -385,7 +387,7 @@ impl Workbench {
                     }
                 });
             }
-            self.remove_group(group);
+            self.remove_group(group, cx);
         }
         self.editors_changed(cx);
         self.save_editor_part_state();
@@ -395,7 +397,6 @@ impl Workbench {
     /// The part's last group went (editor_groups.rs `remove_group`): its window closes, as `doRemoveLastGroup`
     /// closes it.
     pub(super) fn close_auxiliary_part(&mut self, part: u32) {
-        self.clear_pointer_drags_without_notify();
         // The active group is in no part (the panel's): the main part's layout takes the fields.
         if self.editor_groups.active_part() == part {
             self.editor_groups.switch_part(MAIN_PART);

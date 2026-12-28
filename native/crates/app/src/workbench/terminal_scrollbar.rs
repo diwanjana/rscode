@@ -2,7 +2,7 @@
 //! the terminal, its slider dragged and its track pressed (abstractScrollbar.ts `_handlePointerDown`, no
 //! `scrollByPage`), and reached from the window's edge (modernUI edgeScrollbar.ts).
 
-use gpui::{App, Bounds, Context, Entity, CursorStyle, DispatchPhase, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Window, canvas, fill, prelude::*, px};
+use gpui::{App, Bounds, Context, Entity, CursorStyle, DispatchPhase, Hitbox, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window, canvas, fill, prelude::*, px};
 
 use super::Workbench;
 use super::edge_scrollbar::{EdgeTarget, at_window_edge};
@@ -76,6 +76,64 @@ impl Workbench {
         Some(grid::scrollbar(view.instance(id)?, view.metrics.as_ref()?.cell_height))
     }
 
+    /// The terminal scrollbar owns a drag in `window_id`, the only window whose events advance or end it.
+    pub(super) fn terminal_drag_active(&self, window_id: gpui::WindowId) -> bool {
+        self.terminal_view.scrollbar_drag.is_some_and(|drag| drag.window_id == window_id)
+    }
+
+    pub(super) fn terminal_drag_moved(&mut self, pointer: f32, window_id: gpui::WindowId, cx: &mut Context<Self>) {
+        let Some(drag) = self.terminal_view.scrollbar_drag.filter(|drag| drag.window_id == window_id) else { return };
+        self.drag_terminal_slider(drag, pointer, cx);
+    }
+
+    pub(super) fn finish_terminal_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) -> bool {
+        if !self.terminal_view.scrollbar_drag.is_some_and(|drag| drag.window_id == window_id) {
+            return false;
+        }
+        self.end_terminal_slider_drag(cx);
+        true
+    }
+
+    /// Drops a terminal scrollbar drag for `id` before its terminal changes window or stops drawing.
+    pub(super) fn cancel_terminal_scrollbar_drag(&mut self, id: u32) -> bool {
+        if self.terminal_view.scrollbar_drag.is_some_and(|drag| drag.id == id) {
+            self.terminal_view.scrollbar_drag = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends terminal scrollbar drags owned by terminal editors in `ids` whose group closes or moves.
+    pub(super) fn cancel_terminal_scrollbar_drags_in(&mut self, ids: &[u32]) -> bool {
+        if self.terminal_view.scrollbar_drag.is_some_and(|drag| ids.contains(&drag.id)) {
+            self.terminal_view.scrollbar_drag = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends a terminal scrollbar drag whose terminal is no longer painted in any editor group or the visible panel.
+    pub(super) fn cancel_hidden_terminal_scrollbar_drag(&mut self) -> bool {
+        let Some(drag) = self.terminal_view.scrollbar_drag else { return false };
+        let id = drag.id;
+        let visible = if self.terminal_view.editor_instances.contains(&id) {
+            self.editors
+                .group_ids_mru()
+                .into_iter()
+                .any(|group| self.editors.group_active_tab(group).and_then(super::terminal_editor::terminal_editor_id) == Some(id))
+        } else {
+            self.terminal_view_visible()
+                && self.terminal_view.groups.get(self.terminal_view.active_group).is_some_and(|group| group.instances.contains(&id))
+        };
+        if visible {
+            return false;
+        }
+        self.terminal_view.scrollbar_drag = None;
+        true
+    }
+
     fn drag_terminal_slider(&mut self, drag: TerminalSliderDrag, pointer: f32, cx: &mut Context<Self>) {
         self.scroll_terminal_to(drag.id, drag.state.position_dragged(pointer - drag.pointer));
         cx.notify();
@@ -104,23 +162,6 @@ fn paint_terminal_scrollbar(workbench: Entity<Workbench>, id: u32, bounds: Bound
     let (hitbox, slider_hitbox) = hitboxes.unzip();
     let edge = hitbox.clone().filter(|_| at_window_edge(track, window)).map(|probe| (track, probe, bar));
     workbench.update(cx, |workbench, _| workbench.note_edge_track(EdgeTarget::Terminal(id), edge));
-    // Read when the event comes: a quick click can release before the frame that would see its drag.
-    let moved = workbench.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-        let window_id = window.window_handle().window_id();
-        let Some(drag) = moved.read(cx).terminal_view.scrollbar_drag.filter(|drag| drag.id == id && drag.window_id == window_id && phase == DispatchPhase::Bubble) else { return };
-        moved.update(cx, |workbench, cx| match event.pressed_button {
-            Some(MouseButton::Left) => workbench.drag_terminal_slider(drag, f32::from(event.position.y), cx),
-            _ => workbench.end_terminal_slider_drag(cx),
-        });
-    });
-    let released = workbench.clone();
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-        let window_id = window.window_handle().window_id();
-        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && released.read(cx).terminal_view.scrollbar_drag.is_some_and(|drag| drag.id == id && drag.window_id == window_id) {
-            released.update(cx, |workbench, cx| workbench.end_terminal_slider_drag(cx));
-        }
-    });
 
     let read = workbench.read(cx);
     let view = &read.terminal_view;
