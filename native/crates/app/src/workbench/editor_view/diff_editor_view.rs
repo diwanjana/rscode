@@ -1094,7 +1094,7 @@ impl Workbench {
             _ => None,
         };
         let slider = self.theme.color("scrollbarSlider.background");
-        let (workbench, group) = (cx.entity(), self.editors.id);
+        let (workbench, target) = (cx.entity(), self.scroll_target(modified_id));
         div()
             .id("diff-overview")
             .debug_selector(|| "diff-overview".into())
@@ -1108,7 +1108,7 @@ impl Workbench {
                     move |bounds, (hitbox, at_edge), window, cx| {
                         // edgeScrollbar.ts: at the window's edge the ruler hands the modified editor's scrollbar a press.
                         let edge = at_edge.then(|| (bounds, hitbox.clone(), scrollbar));
-                        workbench.update(cx, |workbench, _| workbench.note_edge_track(crate::workbench::edge_scrollbar::EdgeTarget::DiffOverview(group), edge));
+                        workbench.update(cx, |workbench, _| workbench.note_editor_edge_track(target, true, edge));
                         // overviewRulerFeature.ts: a pointer down on the ruler is `delegateVerticalScrollbarPointerDown` of
                         // the modified editor, so a press on the track jumps there and one on the viewport slider drags it.
                         window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
@@ -1117,10 +1117,7 @@ impl Workbench {
                             }
                             cx.stop_propagation();
                             workbench.update(cx, |workbench, cx| {
-                                if group != workbench.editors.id {
-                                    workbench.focus_group(group, window, cx);
-                                }
-                                workbench.press_scrollbar(modified_id, gpui::Axis::Vertical, f32::from(event.position.y - bounds.top()), f32::from(event.position.y), window, cx);
+                                workbench.press_scrollbar(target, gpui::Axis::Vertical, f32::from(event.position.y - bounds.top()), f32::from(event.position.y), window, cx);
                             });
                         });
                         let height = f32::from(bounds.size.height);

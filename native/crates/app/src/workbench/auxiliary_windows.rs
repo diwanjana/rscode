@@ -459,13 +459,33 @@ impl Workbench {
     /// Scrollbar and minimap events can outlive a change of focus. Invalidate the part that owns the gesture.
     pub(super) fn notify_scrollbar_view(&self, group: u32, cx: &mut Context<Self>) {
         let view = match self.part_of_group(group) {
-            Some(MAIN_PART) => self.part_views.get(&super::part_view::CachedPart::Grid(super::layout::Part::Editor)).map(|view| view.entity_id()),
+            Some(MAIN_PART) => self.main_editor_view(),
             Some(part) => self.auxiliary_windows.windows.iter().find(|state| state.part == part).and_then(|state| state.drawn_in),
             None => None,
         };
         match view {
             Some(view) => App::notify(cx, view),
             None => cx.notify(),
+        }
+    }
+
+    fn main_editor_view(&self) -> Option<gpui::EntityId> {
+        self.part_views.get(&super::part_view::CachedPart::Grid(super::layout::Part::Editor)).map(|view| view.entity_id())
+    }
+
+    /// The minimap timers are shared. Another window can restart a timer while the first still shows its slider.
+    /// Only expiry needs every editor view. Each view schedules its own transition frames.
+    pub(super) fn notify_minimap_fade(&self, group: u32, cx: &mut Context<Self>) {
+        if self.auxiliary_windows.windows.is_empty() {
+            return self.notify_scrollbar_view(group, cx);
+        }
+        if self.part_of_group(group).is_none() {
+            cx.notify();
+        } else if let Some(view) = self.main_editor_view() {
+            App::notify(cx, view);
+        }
+        for view in self.auxiliary_windows.windows.iter().filter_map(|state| state.drawn_in) {
+            App::notify(cx, view);
         }
     }
 

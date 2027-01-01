@@ -1580,6 +1580,9 @@ impl Workbench {
         // A code editor of the tab without the focus (code_editors.rs) lays out, scrolls and takes presses as itself.
         let drawn = self.editors.drawn;
         let model_id = editor.model_id;
+        let scroll_target = self.scroll_target(model_id);
+        // A focused reply owns the keyboard, but the file around its view zone still owns the window edge.
+        let edge_track = scroll_target.tab == Some(model_id) || (drawn.is_none() && self.editors.focused_zone_editor().is_none());
         let editor_hitbox = Rc::new(RefCell::new(None::<Hitbox>));
         self.editor_accessibility(div().id(("text-area", editor.model_id as usize)), editor, window)
             .debug_selector(move || format!("text-area-{model_id}"))
@@ -1801,11 +1804,14 @@ impl Workbench {
                     )
                     // testResultsOutput.ts `commonEditorOptions`: `overviewRulerLanes: 0` in a result message's editor.
                     .when(!in_cell && editor.document().scheme != crate::testing::TEST_DATA_SCHEME && self.call_stack_frame(editor).is_none(), |area| area.child(div().debug_selector(move || format!("overview-ruler-{model_id}")).absolute().top_0().right_0().h_full().child(self.overview_ruler(editor, scroll_beyond_last_line).h_full())))
-                    .when(!in_multi_diff, |area| area.child(self.scrollbars_canvas(editor, metrics, group, drawn.is_none().then_some(group), cx).absolute().inset_0()))
+                    .when(!in_multi_diff, |area| area.child(self.scrollbars_canvas(editor, metrics, scroll_target, edge_track, cx).absolute().inset_0()))
                     // contextmenu.ts: a right press on the scrollbar (MouseTargetType.SCROLLBAR) shows the minimap menu.
                     .child(div().absolute().top_0().bottom_0().right_0().w(px(vertical_scrollbar_width)).on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_scrollbar_context_menu(group, event.position, window, cx)),
+                        cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            workbench.show_scrollbar_context_menu(scroll_target, event.position, window, cx);
+                        }),
                     )),
             )
             .when(editor.scroll.top > 0. && !in_multi_diff, |area| area.child(div().absolute().top_0().left_0().right(px(vertical_scrollbar_width)).h(px(SCROLL_SHADOW_HEIGHT)).cursor_default().child(self.scroll_shadow().size_full())))
@@ -1813,7 +1819,7 @@ impl Workbench {
             // testing.css: the coverage toolbar's z-index 1 is under the sticky scroll and the minimap.
             .children(self.coverage_toolbar(editor, window, cx))
             .child(shifted().font_weight(metrics.font_weight).children(self.sticky_scroll_widget(editor, metrics, window, cx)))
-            .children(self.minimap(editor, group, cx))
+            .children(self.minimap(editor, scroll_target, cx))
             .child(
                 shifted()
                     .children(middle_scroll_dot)
@@ -2169,7 +2175,7 @@ impl Workbench {
     /// The sliders over the overview ruler and along the bottom (scrollbars.css, abstractScrollbar.ts): a press
     /// on a track centers the slider on the pointer, then the slider follows the pointer until release.
     /// A group's vertical track at the window's right edge is noted for the gutter beside it (edge_scrollbar.rs).
-    fn scrollbars_canvas(&self, editor: &OpenEditor, metrics: EditorMetrics, group: u32, edge_group: Option<u32>, cx: &mut Context<Self>) -> gpui::Canvas<ScrollbarHitboxes> {
+    fn scrollbars_canvas(&self, editor: &OpenEditor, metrics: EditorMetrics, target: ScrollTarget, at_edge: bool, cx: &mut Context<Self>) -> gpui::Canvas<ScrollbarHitboxes> {
         let viewport = self.editors.viewport;
         let mut vertical = editor.vertical_scrollbar(viewport);
         let mut horizontal = editor.horizontal_scrollbar(viewport);
@@ -2183,7 +2189,6 @@ impl Workbench {
         let opacity = self.scrollbars.opacity(cx.background_executor().now());
         let shown = self.scrollbars.shown;
         let drag = self.scrollbars.drag;
-        let model_id = editor.model_id;
         let faded = |key: &str| {
             let color = self.color(key);
             Rgba { a: color.a * opacity, ..color }
@@ -2212,18 +2217,18 @@ impl Workbench {
                 }
                 // Above the tracks: a probe that does not block, for the edge's `elementFromPoint` check.
                 let vertical = Bounds::new(point(bounds.right() - px(viewport.vertical_scrollbar_width), bounds.top()), size(px(viewport.vertical_scrollbar_width), px(bars[0].1.track)));
-                let probe = (edge_group.is_some() && super::edge_scrollbar::at_window_edge(vertical, window)).then(|| window.insert_hitbox(vertical, HitboxBehavior::Normal));
+                let probe = (at_edge && super::edge_scrollbar::at_window_edge(vertical, window)).then(|| window.insert_hitbox(vertical, HitboxBehavior::Normal));
                 (tracks, probe, sliders)
             },
             move |bounds, (tracks, probe, sliders), window, cx| {
                 let vertical = bars[0].1;
                 let track = Bounds::new(point(bounds.right() - px(viewport.vertical_scrollbar_width), bounds.top()), size(px(viewport.vertical_scrollbar_width), px(vertical.track)));
-                if let Some(group) = edge_group {
-                    workbench.update(cx, |workbench, _| workbench.note_edge_track(super::edge_scrollbar::EdgeTarget::Editor(group), probe.map(|probe| (track, probe, vertical))));
+                if at_edge {
+                    workbench.update(cx, |workbench, _| workbench.note_editor_edge_track(target, false, probe.map(|probe| (track, probe, vertical))));
                 }
                 for (axis, slider) in sliders.iter().flatten() {
                     let color = match drag {
-                        Some(drag) if drag.group == group && drag.model_id == model_id && drag.axis == *axis => colors[2],
+                        Some(drag) if drag.target == target && drag.axis == *axis => colors[2],
                         _ if slider.is_hovered(window) => colors[1],
                         _ => colors[0],
                     };
@@ -2250,7 +2255,7 @@ impl Workbench {
                     }
                     if event.button == MouseButton::Right && *axis == Axis::Horizontal {
                         cx.stop_propagation();
-                        workbench.update(cx, |workbench, cx| workbench.show_scrollbar_context_menu(group, event.position, window, cx));
+                        workbench.update(cx, |workbench, cx| workbench.show_scrollbar_context_menu(target, event.position, window, cx));
                         return;
                     }
                     if event.button != MouseButton::Left {
@@ -2261,15 +2266,7 @@ impl Workbench {
                         Axis::Horizontal => (event.position.x, track.left()),
                     };
                     cx.stop_propagation();
-                    workbench.update(cx, |workbench, cx| {
-                        // The track's blocking hitbox keeps the group body's focus guard from seeing this press.
-                        workbench.focus_group_for_press(group, window, cx);
-                        if workbench.editors.id != group || workbench.editors.editor_by_id(model_id).is_none() {
-                            return;
-                        }
-                        workbench.focus_code_editor(model_id, window, cx);
-                        workbench.press_scrollbar(model_id, *axis, f32::from(pointer - start), f32::from(pointer), window, cx);
-                    });
+                    workbench.update(cx, |workbench, cx| workbench.press_scrollbar(target, *axis, f32::from(pointer - start), f32::from(pointer), window, cx));
                 });
             },
         )
@@ -2340,7 +2337,7 @@ impl Workbench {
     fn finish_pointer_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) {
         if let Some(drag) = self.scrollbars.drag.filter(|drag| drag.window_id == window_id) {
             self.scrollbars.drag = None;
-            self.hide_scrollbars(drag.group, cx);
+            self.hide_scrollbars(drag.target.group, cx);
         }
         self.finish_minimap_drag(window_id, cx);
         self.finish_terminal_drag(window_id, cx);
@@ -2349,7 +2346,7 @@ impl Workbench {
     /// Start a new gesture after a window or part moved: an active drag cannot span the move's old window and group.
     pub(super) fn cancel_pointer_drags(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.scrollbars.drag.take() {
-            self.hide_scrollbars(drag.group, cx);
+            self.hide_scrollbars(drag.target.group, cx);
         }
         self.cancel_minimap_drag(cx);
         if self.terminal_view.scrollbar_drag.take().is_some() {
@@ -2361,7 +2358,7 @@ impl Workbench {
     pub(super) fn cancel_pointer_drags_for_group(&mut self, group: u32, cx: &mut Context<Self>) {
         let terminals: Vec<u32> = self.editors.group_tabs(group).0.iter().filter_map(super::terminal_editor::terminal_editor_id).collect();
         let now = cx.background_executor().now();
-        let scrollbar = self.scrollbars.drag.is_some_and(|drag| drag.group == group);
+        let scrollbar = self.scrollbars.drag.is_some_and(|drag| drag.target.group == group);
         if scrollbar {
             self.scrollbars.drag = None;
         }
@@ -2374,38 +2371,80 @@ impl Workbench {
         }
     }
 
+    pub(super) fn scroll_target(&self, model_id: u32) -> ScrollTarget {
+        ScrollTarget { group: self.editors.id, tab: self.editors.active_tab_id(), model_id }
+    }
+
+    /// mouseTarget.ts resolves the event against the current view model. An earlier frame's tab can still be open
+    /// in this group, and a single tab can show several code editors (a comment reply or either side of a diff).
+    fn scroll_target_current(&self, target: ScrollTarget) -> bool {
+        let tab = if target.group == self.editors.id {
+            self.editors.active_tab_id()
+        } else {
+            self.editors.group(target.group).and_then(|group| group.active_tab_id())
+        };
+        tab.is_some() && tab == target.tab && (tab == Some(target.model_id) || self.code_editor_shown(target.group, target.model_id))
+    }
+
+    /// Keep a drag across group focus changes, but never activate a group just to scroll its hidden tab.
+    pub(super) fn with_scroll_target(&mut self, target: ScrollTarget, scroll: impl FnOnce(&mut Self) -> bool) -> bool {
+        if !self.scroll_target_current(target) {
+            return false;
+        }
+        if self.editors.id == target.group { scroll(self) } else { self.with_group(target.group, scroll) }
+    }
+
+    /// The blocking hitbox skips the group body's press guard. Validate the painted tab before moving focus.
+    pub(super) fn focus_scroll_target(&mut self, target: ScrollTarget, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.scroll_target_current(target) {
+            return false;
+        }
+        if self.group_window(target.group) != Some(window.window_handle()) && self.part_of_group(target.group).is_some() {
+            return false;
+        }
+        self.focus_group_for_press(target.group, window, cx);
+        if self.editors.id != target.group || self.editors.active_tab_id() != target.tab {
+            return false;
+        }
+        let embedded = target.tab != Some(target.model_id);
+        if embedded && self.editors.editor_by_id(target.model_id).is_none() {
+            return false;
+        }
+        if embedded || self.editors.focused_zone_editor().is_some() || !self.editor_focus.is_focused(window) {
+            self.focus_code_editor(target.model_id, window, cx);
+        }
+        true
+    }
+
     /// A press on a track: outside the slider it jumps to center the slider there, then a drag starts.
-    pub(super) fn press_scrollbar(&mut self, model_id: u32, axis: Axis, offset: f32, pointer: f32, window: &Window, cx: &mut Context<Self>) {
-        let group = self.editors.id;
+    pub(super) fn press_scrollbar(&mut self, target: ScrollTarget, axis: Axis, offset: f32, pointer: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_scroll_target(target, window, cx) {
+            return;
+        }
         let window_id = window.window_handle().window_id();
-        let viewport = self.code_editor_viewport(model_id);
-        let Some(editor) = self.editors.code_editor_mut(model_id) else { return };
+        let viewport = self.code_editor_viewport(target.model_id);
+        let Some(editor) = self.editors.code_editor_mut(target.model_id) else { return };
         let bar = scrollbar(editor, axis, viewport);
         let on_slider = (bar.slider_position..bar.slider_position + bar.slider_size).contains(&offset);
         if !on_slider {
             set_axis_scroll(editor, axis, bar.position_at(offset), viewport);
         }
         let state = scrollbar(editor, axis, viewport);
-        self.scrollbars.drag = Some(SliderDrag { window_id, group, model_id, axis, pointer, state });
+        self.scrollbars.drag = Some(SliderDrag { window_id, target, axis, pointer, state });
         self.editor_scrolled(cx);
     }
 
     /// The slider stays bound to the editor it was pressed in, even if the active group changes during the drag.
     fn drag_slider(&mut self, drag: SliderDrag, pointer: f32, cx: &mut Context<Self>) {
-        let handled = match drag.group == self.editors.id {
-            true => self.scroll_dragged_editor(drag, pointer, cx),
-            false if self.editors.group(drag.group).is_some() => self.with_group(drag.group, |workbench| workbench.scroll_dragged_editor(drag, pointer, cx)),
-            false => false,
-        };
-        if !handled {
+        if !self.with_scroll_target(drag.target, |workbench| workbench.scroll_dragged_editor(drag, pointer, cx)) {
             self.scrollbars.drag = None;
-            self.hide_scrollbars(drag.group, cx);
+            self.hide_scrollbars(drag.target.group, cx);
         }
     }
 
     fn scroll_dragged_editor(&mut self, drag: SliderDrag, pointer: f32, cx: &mut Context<Self>) -> bool {
-        let viewport = self.code_editor_viewport(drag.model_id);
-        let Some(editor) = self.editors.code_editor_mut(drag.model_id) else { return false };
+        let viewport = self.code_editor_viewport(drag.target.model_id);
+        let Some(editor) = self.editors.code_editor_mut(drag.target.model_id) else { return false };
         if set_axis_scroll(editor, drag.axis, drag.state.position_dragged(pointer - drag.pointer), viewport) {
             self.editor_scrolled(cx);
         }
@@ -4280,13 +4319,19 @@ pub(super) fn ease(x: f32) -> f32 {
     super::transition::cubic_bezier(0.25, 0.1, 0.25, 1., x)
 }
 
+/// The tab owns the painted code editor, even when a different editor of the same tab has the keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScrollTarget {
+    pub(super) group: u32,
+    tab: Option<u32>,
+    pub(super) model_id: u32,
+}
+
 #[derive(Clone, Copy)]
 struct SliderDrag {
     /// The window that accepted the press, the only one whose pointer events advance or end the drag.
     window_id: gpui::WindowId,
-    /// The group and code editor the drag started in.
-    group: u32,
-    model_id: u32,
+    target: ScrollTarget,
     axis: Axis,
     /// The pointer's window coordinate along the axis at the press, and the scrollbar then.
     pointer: f32,

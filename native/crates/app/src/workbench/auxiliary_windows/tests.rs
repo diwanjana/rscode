@@ -108,6 +108,16 @@ fn editor_window(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext
     workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.windows.iter().find(|window| window.part == part).unwrap().handle.unwrap().into())
 }
 
+fn observe_editor_window(handle: AnyWindowHandle, cx: &mut VisualTestContext) -> (std::rc::Rc<std::cell::Cell<bool>>, gpui::Subscription) {
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observer = cx.update(|_, cx| {
+        let root = handle.downcast::<super::AuxiliaryWindow>().unwrap().entity(cx).unwrap();
+        let notified = notified.clone();
+        cx.observe(&root, move |_, _| notified.set(true))
+    });
+    (notified, observer)
+}
+
 #[gpui::test]
 fn move_editor_into_new_window_opens_a_part_with_the_editor(cx: &mut TestAppContext) {
     let (_dir, workbench, cx) = workbench_with("move", &["a.txt", "b.txt"], cx);
@@ -405,6 +415,65 @@ fn closing_another_window_or_part_keeps_the_main_editors_drag(cx: &mut TestAppCo
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Isolate the minimap timers from the editor scrollbar's own hide delay.
+fn scroll_minimap(workbench: &gpui::Entity<Workbench>, group: u32, top: f32, cx: &mut VisualTestContext) {
+    workbench.update(cx, |workbench, cx| workbench.with_group(group, |workbench| {
+        let viewport = workbench.editors.viewport;
+        assert!(workbench.editors.active_mut().unwrap().set_scroll(top, 0., viewport));
+        workbench.minimap_scrolled(cx);
+        workbench.notify_scrollbar_view(group, cx);
+    }));
+    cx.run_until_parked();
+}
+
+/// minimap.ts `_hideSliderAfterScrollScheduler` repaints the first window even if the second restarted the timer.
+#[gpui::test]
+fn the_minimap_slider_fades_in_the_editor_window_after_scrolling_the_main_window(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("minimap-slider-fade", &["a.txt"], cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.copyEditorToNewWindow", cx);
+    let groups = workbench.read_with(cx, |workbench, _| workbench.groups_in_grid_order());
+    let handle = editor_window(&workbench, cx);
+    let mut editor_cx = VisualTestContext::from_window(handle, cx);
+    scroll_minimap(&workbench, groups[1], 120., &mut editor_cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    scroll_minimap(&workbench, groups[0], 240., cx);
+    let (notified, _observer) = observe_editor_window(handle, cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(501));
+    cx.run_until_parked();
+    assert!(notified.get(), "the first window needs another frame to start fading its slider");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// minimap.ts `_hideSoon`: a second scroll restarts the delay, even at the same offset in another window.
+/// A hidden minimap must stop intercepting clicks in both windows.
+#[gpui::test]
+fn minimap_autohide_expires_in_both_windows_after_the_second_scroll(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with_settings("minimap-autohide", &["a.txt"], r#"{ "editor.minimap.autohide": "scroll" }"#, cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.copyEditorToNewWindow", cx);
+    let groups = workbench.read_with(cx, |workbench, _| workbench.groups_in_grid_order());
+    let mut editor_cx = VisualTestContext::from_window(editor_window(&workbench, cx), cx);
+    let takes_pointer = |group: u32, cx: &mut VisualTestContext| {
+        let model = workbench.read_with(cx, |workbench, _| workbench.editors.group_active(group).unwrap().0.model_id);
+        let bounds = cx.debug_bounds(format!("minimap-{model}").leak()).expect("the minimap is laid out");
+        cx.read_rendered_frame(|_, hitboxes| hitboxes.iter().any(|hitbox| hitbox.bounds == bounds && hitbox.behavior == gpui::HitboxBehavior::BlockMouseExceptScroll))
+    };
+
+    scroll_minimap(&workbench, groups[0], 120., cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    scroll_minimap(&workbench, groups[1], 120., &mut editor_cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(350));
+    cx.run_until_parked();
+    assert!(takes_pointer(groups[0], cx));
+    assert!(takes_pointer(groups[1], &mut editor_cx));
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(!takes_pointer(groups[0], cx), "the first window drops the minimap hitbox too");
+    assert!(!takes_pointer(groups[1], &mut editor_cx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The global pointer monitor still belongs to the editor window when the main window regains focus.
 #[gpui::test]
 fn releasing_an_auxiliary_scrollbar_or_minimap_repaints_its_window_after_focus_moves(cx: &mut TestAppContext) {
@@ -414,12 +483,7 @@ fn releasing_an_auxiliary_scrollbar_or_minimap_repaints_its_window_after_focus_m
     let handle = editor_window(&workbench, cx);
     let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
     let group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
-    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
-    let _observer = cx.update(|_, cx| {
-        let root = handle.downcast::<super::AuxiliaryWindow>().unwrap().entity(cx).unwrap();
-        let notified = notified.clone();
-        cx.observe(&root, move |_, _| notified.set(true))
-    });
+    let (notified, _observer) = observe_editor_window(handle, cx);
     let mut editor_cx = VisualTestContext::from_window(handle, cx);
     for minimap in [false, true] {
         workbench.update(cx, |workbench, cx| workbench.window_activated(Some(part), cx));
@@ -440,6 +504,54 @@ fn releasing_an_auxiliary_scrollbar_or_minimap_repaints_its_window_after_focus_m
         editor_cx.run_until_parked();
         assert!(notified.get(), "the editor window must repaint the released slider (minimap = {minimap})");
         assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A pointer monitor can outlive the tab it started on. A move in the old window must leave both tabs and the
+/// main window's focus alone even though the old model still belongs to this editor group.
+#[gpui::test]
+fn switching_tabs_ends_an_auxiliary_scrollbar_or_minimap_drag_on_the_next_move(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("drag-hidden-tab", &["a.txt", "b.txt"], cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    let group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
+    let mut editor_cx = VisualTestContext::from_window(handle, cx);
+    run_in(handle, &workbench, "workbench.action.files.newUntitledFile", cx);
+    for minimap in [false, true] {
+        workbench.update(cx, |workbench, cx| {
+            workbench.window_activated(Some(part), cx);
+            workbench.editors.activate(0);
+            workbench.editors_changed(cx);
+        });
+        cx.run_until_parked();
+        let start = if minimap {
+            start_minimap_drag(&workbench, group, &mut editor_cx)
+        } else {
+            start_scrollbar_drag(&workbench, group, &mut editor_cx)
+        };
+        let top = workbench.update(cx, |workbench, cx| {
+            assert!(workbench.pointer_drag_active(handle.window_id()));
+            let top = workbench.editors.active().unwrap().scroll.top;
+            workbench.editors.activate(1);
+            workbench.editors_changed(cx);
+            workbench.window_activated(None, cx);
+            top
+        });
+        cx.run_until_parked();
+        let end = point(start.x, start.y + px(60.));
+        editor_cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        workbench.read_with(cx, |workbench, _| {
+            let (tabs, active) = workbench.editors.group_tabs(group);
+            assert_eq!(active, Some(1));
+            assert_eq!(tabs[0].scroll.top, top, "the hidden tab stays put (minimap = {minimap})");
+            assert_eq!(tabs[1].scroll.top, 0.);
+            assert!(!workbench.pointer_drag_active(handle.window_id()));
+            assert_eq!(workbench.part_of_group(workbench.editors.id), Some(MAIN_PART));
+        });
+        editor_cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -9,6 +9,7 @@ use gpui::{Axis, Bounds, Context, Div, Hitbox, MouseButton, MouseDownEvent, Mous
 use serde_json::json;
 
 use super::Workbench;
+use super::editor_view::ScrollTarget;
 use super::list_scroll::ListId;
 use crate::editor::Scrollbar;
 
@@ -29,6 +30,7 @@ struct EdgeTrack {
     track: Bounds<Pixels>,
     probe: Hitbox,
     bar: Scrollbar,
+    editor: Option<ScrollTarget>,
 }
 
 #[derive(Default)]
@@ -45,8 +47,18 @@ pub(super) fn at_window_edge(track: Bounds<Pixels>, window: &Window) -> bool {
 impl Workbench {
     /// Notes `target`'s track as it paints at the window's edge, or forgets it.
     pub(super) fn note_edge_track(&mut self, target: EdgeTarget, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>) {
+        self.set_edge_track(target, track, None);
+    }
+
+    /// Keep a single slot per group and kind of track, with the editor that supplied its geometry.
+    pub(super) fn note_editor_edge_track(&mut self, editor: ScrollTarget, overview: bool, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>) {
+        let target = if overview { EdgeTarget::DiffOverview(editor.group) } else { EdgeTarget::Editor(editor.group) };
+        self.set_edge_track(target, track, Some(editor));
+    }
+
+    fn set_edge_track(&mut self, target: EdgeTarget, track: Option<(Bounds<Pixels>, Hitbox, Scrollbar)>, editor: Option<ScrollTarget>) {
         match track {
-            Some((track, probe, bar)) => drop(self.edge_scrollbars.tracks.insert(target, EdgeTrack { track, probe, bar })),
+            Some((track, probe, bar)) => drop(self.edge_scrollbars.tracks.insert(target, EdgeTrack { track, probe, bar, editor })),
             None => drop(self.edge_scrollbars.tracks.remove(&target)),
         }
     }
@@ -113,23 +125,9 @@ impl Workbench {
         let edge = &self.edge_scrollbars.tracks[&target];
         let (offset, bar) = (f32::from(y - edge.track.top()), edge.bar);
         match target {
-            EdgeTarget::Editor(group) => {
-                if group != self.editors.id {
-                    self.focus_group(group, window, cx);
-                }
-                if let Some(model_id) = self.editors.active().map(|editor| editor.model_id) {
-                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), window, cx);
-                }
-            }
-            EdgeTarget::DiffOverview(group) => {
-                if group != self.editors.id {
-                    self.focus_group(group, window, cx);
-                }
-                let model_id = self.editors.active_diff().and_then(|input| {
-                    input.modified_editor.as_ref().map(|editor| editor.model_id).or_else(|| self.editors.model(&input.modified.scheme, &input.modified.path).map(|editor| editor.model_id))
-                });
-                if let Some(model_id) = model_id {
-                    self.press_scrollbar(model_id, Axis::Vertical, offset, f32::from(y), window, cx);
+            EdgeTarget::Editor(_) | EdgeTarget::DiffOverview(_) => {
+                if let Some(editor) = edge.editor {
+                    self.press_scrollbar(editor, Axis::Vertical, offset, f32::from(y), window, cx);
                 }
             }
             EdgeTarget::List(list) => {
