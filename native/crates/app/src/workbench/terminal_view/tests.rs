@@ -1301,6 +1301,8 @@ fn opening_a_file_preserves_a_visible_test_results_scrollbar_drag(cx: &mut gpui:
         let mut result = crate::testing::TestResult::new("run".into(), json!({ "group": 2, "targets": [] }));
         result.add_task(&json!({ "id": "t", "name": "Task", "ctrlId": "c", "running": false }));
         result.append_output("t", &"Test output\r\n".repeat(200), None, None);
+        result.add_task(&json!({ "id": "second", "name": "Second", "ctrlId": "c", "running": false }));
+        result.append_output("second", &"Second output\r\n".repeat(200), None, None);
         workbench.testing.results = vec![result];
         workbench.open_panel_view(TEST_RESULTS_VIEW_ID, cx);
         workbench.show_results_subject(InspectSubject::Task { result: "run".into(), task: 0 });
@@ -1319,6 +1321,13 @@ fn opening_a_file_preserves_a_visible_test_results_scrollbar_drag(cx: &mut gpui:
     let end = start + point(px(0.), px(40.));
     cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
     assert!(viewport_y(&workbench, id, cx) > before);
+    workbench.update(cx, |workbench, _| {
+        workbench.show_results_subject(InspectSubject::Task { result: "run".into(), task: 1 });
+        assert!(workbench.terminal_view.scrollbar_drag.is_none(), "a replacement subject ends the previous drag");
+    });
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let end = press_terminal_slider(&workbench, id, cx);
     workbench.update(cx, |workbench, cx| {
         workbench.close_panel_view(TEST_RESULTS_VIEW_ID, cx);
         assert!(workbench.terminal_view.scrollbar_drag.is_none(), "hiding the output ends the drag");

@@ -674,6 +674,12 @@ impl Workbench {
 
     /// testResultsViewContent.ts `reveal`: the subject's content and its call stack.
     pub(super) fn show_results_subject(&mut self, subject: InspectSubject) {
+        // A new subject reuses the detached terminal, but the old slider belongs to its previous output.
+        if self.testing_view.results_subject.as_ref() != Some(&subject)
+            && let Some((id, _)) = self.testing_view.results_terminal.as_ref()
+        {
+            self.cancel_terminal_scrollbar_drag(*id);
+        }
         self.testing_view.results_subject = Some(subject);
         self.text_selection.collapse_in(super::markdown_view::MARKDOWN_TEXTS);
         self.show_message_editor();
