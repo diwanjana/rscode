@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 use font_info::{EditorFont, EditorFontStyled as _};
 
 use super::Workbench;
+use super::control_characters;
 use super::editor_groups::TabBar;
 use super::minimap_view::minimap_info;
 use super::search_editor_view::SEARCH_EDITOR_SCHEME;
@@ -2092,33 +2093,33 @@ impl Workbench {
         self.sync_active_diff_scroll();
         self.sync_locked_scroll();
         self.host.send_visible_ranges(&self.editors);
-        self.reveal_scrollbars(cx);
         self.minimap_scrolled(cx);
         self.code_lens_scrolled(cx);
         self.inlay_hints_scrolled(cx);
         self.debug_inline_values_scrolled(cx);
-        self.notify_editor_view(cx);
+        self.reveal_scrollbars(self.editors.id, cx);
     }
 
     /// `_reveal`: the scrollbars fade in, and fade out 500ms later unless the pointer is over the editor.
-    fn reveal_scrollbars(&mut self, cx: &mut Context<Self>) {
+    fn reveal_scrollbars(&mut self, group: u32, cx: &mut Context<Self>) {
         self.scrollbars.set_shown(true, cx.background_executor().now());
         self.scrollbars.hide_timer = None;
         if !self.scrollbars.mouse_over && !self.scrollbars.edge_hover && self.scrollbars.drag.is_none() {
             self.scrollbars.hide_timer = Some(cx.spawn(async move |workbench, cx| {
                 cx.background_executor().timer(SCROLLBAR_HIDE_TIMEOUT).await;
-                workbench.update(cx, |workbench, cx| workbench.hide_scrollbars(cx)).ok();
+                workbench.update(cx, |workbench, cx| workbench.hide_scrollbars(group, cx)).ok();
             }));
         }
-        self.notify_editor_view(cx);
+        self.notify_scrollbar_view(group, cx);
     }
 
     /// `_hide`: kept while the pointer is over the editor or drags a slider.
-    fn hide_scrollbars(&mut self, cx: &mut Context<Self>) {
+    fn hide_scrollbars(&mut self, group: u32, cx: &mut Context<Self>) {
         if !self.scrollbars.mouse_over && !self.scrollbars.edge_hover && self.scrollbars.drag.is_none() {
             self.scrollbars.set_shown(false, cx.background_executor().now());
-            self.notify_editor_view(cx);
         }
+        // On release the active color changes even when the pointer keeps the track visible.
+        self.notify_scrollbar_view(group, cx);
     }
 
     /// editorScrollbar.ts `listenOnDomNode: viewDomNode`: mouseover and mouseleave of the whole editor, minimap, sticky
@@ -2154,12 +2155,12 @@ impl Workbench {
             (true, _) => {
                 self.scrollbars.pointer_editor = Some(editor);
                 self.scrollbars.mouse_over = true;
-                self.reveal_scrollbars(cx);
+                self.reveal_scrollbars(editor.0, cx);
             }
             (false, Some(current)) if current == editor => {
                 self.scrollbars.pointer_editor = None;
                 self.scrollbars.mouse_over = false;
-                self.hide_scrollbars(cx);
+                self.hide_scrollbars(editor.0, cx);
             }
             (false, _) => {}
         }
@@ -2191,50 +2192,45 @@ impl Workbench {
         let workbench = cx.entity();
         canvas(
             move |bounds, window, _| {
-                let mut tracks = Vec::new();
-                let mut all_tracks = Vec::new();
-                for (axis, bar) in bars {
+                let mut tracks = [None, None];
+                let mut sliders = [None, None];
+                for (i, (axis, bar)) in bars.into_iter().enumerate() {
+                    if !bar.needed {
+                        continue;
+                    }
                     let track = match axis {
                         Axis::Vertical => Bounds::new(point(bounds.right() - px(viewport.vertical_scrollbar_width), bounds.top()), size(px(viewport.vertical_scrollbar_width), px(bar.track))),
                         Axis::Horizontal => Bounds::new(point(bounds.left() + px(metrics.content_left()), bounds.bottom() - px(viewport.horizontal_scrollbar_height)), size(px(bar.track), px(viewport.horizontal_scrollbar_height))),
                     };
-                    // An invisible scrollbar takes no pointer events (.invisible { pointer-events: none }); its bounds still
-                    // let a press that lands before the reveal frame start dragging it.
-                    if bar.needed {
-                        all_tracks.push((track, axis));
-                        if shown {
-                            tracks.push((window.insert_hitbox(track, HitboxBehavior::BlockMouse), track, axis));
-                        }
+                    // .invisible has pointer-events: none. A nonblocking probe still sees a press after reveal but
+                    // before the next paint, unless a context view or another overlay took the hit.
+                    let behavior = if shown { HitboxBehavior::BlockMouse } else { HitboxBehavior::Normal };
+                    tracks[i] = Some((axis, window.insert_hitbox(track, behavior)));
+                    if shown {
+                        sliders[i] = Some((axis, window.insert_hitbox(slider_bounds(track, axis, bar), HitboxBehavior::Normal)));
                     }
                 }
-                // Over the tracks, blocking nothing: what a slider's hover color asks.
-                let sliders = tracks.iter().map(|(_, track, axis)| (*axis, window.insert_hitbox(slider_bounds(*track, *axis, bars.iter().find(|(bar_axis, _)| bar_axis == axis).expect("a track per bar").1), HitboxBehavior::Normal))).collect::<Vec<_>>();
                 // Above the tracks: a probe that does not block, for the edge's `elementFromPoint` check.
                 let vertical = Bounds::new(point(bounds.right() - px(viewport.vertical_scrollbar_width), bounds.top()), size(px(viewport.vertical_scrollbar_width), px(bars[0].1.track)));
                 let probe = (edge_group.is_some() && super::edge_scrollbar::at_window_edge(vertical, window)).then(|| window.insert_hitbox(vertical, HitboxBehavior::Normal));
-                (tracks, all_tracks, probe, sliders)
+                (tracks, probe, sliders)
             },
-            move |bounds, (tracks, all_tracks, probe, slider_hitboxes), window, cx| {
+            move |bounds, (tracks, probe, sliders), window, cx| {
                 let vertical = bars[0].1;
                 let track = Bounds::new(point(bounds.right() - px(viewport.vertical_scrollbar_width), bounds.top()), size(px(viewport.vertical_scrollbar_width), px(vertical.track)));
                 if let Some(group) = edge_group {
                     workbench.update(cx, |workbench, _| workbench.note_edge_track(super::edge_scrollbar::EdgeTarget::Editor(group), probe.map(|probe| (track, probe, vertical))));
                 }
-                let mut sliders = Vec::new();
-                for (axis, bar) in bars {
-                    let Some((_, track, _)) = tracks.iter().find(|(_, _, track_axis)| *track_axis == axis) else { continue };
-                    let slider = slider_bounds(*track, axis, bar);
-                    let hovered = slider_hitboxes.iter().any(|(slider_axis, hitbox)| *slider_axis == axis && hitbox.is_hovered(window));
+                for (axis, slider) in sliders.iter().flatten() {
                     let color = match drag {
-                        Some(drag) if drag.group == group && drag.model_id == model_id && drag.axis == axis => colors[2],
-                        _ if hovered => colors[1],
+                        Some(drag) if drag.group == group && drag.model_id == model_id && drag.axis == *axis => colors[2],
+                        _ if slider.is_hovered(window) => colors[1],
                         _ => colors[0],
                     };
                     // roundedCorners.css: Modern UI rounds the scrollbar sliders 4px.
-                    window.paint_quad(fill(slider, color).corner_radii(px(super::list_scroll::SLIDER_RADIUS)));
-                    sliders.push(slider);
+                    window.paint_quad(fill(slider.bounds, color).corner_radii(px(super::list_scroll::SLIDER_RADIUS)));
                 }
-                let hovered_slider = move |window: &Window| slider_hitboxes.iter().any(|(_, hitbox)| hitbox.is_hovered(window));
+                let hovered_slider = move |window: &Window| sliders.iter().flatten().any(|(_, hitbox)| hitbox.is_hovered(window));
                 let painted_hover = hovered_slider(window);
                 // The view this paints in draws the slider's hover again, not the whole window.
                 let painted_in = window.current_view();
@@ -2248,48 +2244,32 @@ impl Workbench {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
-                    let hovered = tracks.iter().find(|(hitbox, _, _)| hitbox.is_hovered(window)).map(|(_, track, axis)| (*track, *axis));
-                    // A track with no painted hitbox was hidden when it painted; only that case can fall back to its bounds,
-                    // and never when a hitbox existed but an overlay kept it from being hovered.
-                    let target = hovered.or_else(|| tracks.is_empty().then(|| all_tracks.iter().find(|(track, _)| track.contains(&event.position)).copied()).flatten());
-                    if event.button == MouseButton::Right {
-                        let Some((_, axis)) = target else { return };
-                        if axis != Axis::Horizontal {
-                            return;
-                        }
-                        let consumed = workbench.update(cx, |workbench, cx| {
-                            if !workbench.scrollbars.shown {
-                                return false;
-                            }
-                            workbench.show_scrollbar_context_menu(group, event.position, window, cx);
-                            true
-                        });
-                        if consumed {
-                            cx.stop_propagation();
-                        }
+                    let Some((axis, track)) = tracks.iter().flatten().find(|(_, hitbox)| hitbox.is_hovered(window)) else { return };
+                    if !workbench.read(cx).scrollbars.shown {
+                        return;
+                    }
+                    if event.button == MouseButton::Right && *axis == Axis::Horizontal {
+                        cx.stop_propagation();
+                        workbench.update(cx, |workbench, cx| workbench.show_scrollbar_context_menu(group, event.position, window, cx));
                         return;
                     }
                     if event.button != MouseButton::Left {
                         return;
                     }
-                    let Some((track, axis)) = target else { return };
-                    let along = |position: Point<Pixels>| f32::from(if axis == Axis::Vertical { position.y - track.top() } else { position.x - track.left() });
-                    let offset = along(event.position);
-                    let pointer = f32::from(if axis == Axis::Vertical { event.position.y } else { event.position.x });
-                    let consumed = workbench.update(cx, |workbench, cx| {
-                        // A track whose reveal has not painted yet takes the press only once the scrollbars are revealed.
-                        if !workbench.scrollbars.shown {
-                            return false;
-                        }
+                    let (pointer, start) = match axis {
+                        Axis::Vertical => (event.position.y, track.top()),
+                        Axis::Horizontal => (event.position.x, track.left()),
+                    };
+                    cx.stop_propagation();
+                    workbench.update(cx, |workbench, cx| {
                         // The track's blocking hitbox keeps the group body's focus guard from seeing this press.
                         workbench.focus_group_for_press(group, window, cx);
+                        if workbench.editors.id != group || workbench.editors.editor_by_id(model_id).is_none() {
+                            return;
+                        }
                         workbench.focus_code_editor(model_id, window, cx);
-                        workbench.press_scrollbar(model_id, axis, offset, pointer, window, cx);
-                        true
+                        workbench.press_scrollbar(model_id, *axis, f32::from(pointer - start), f32::from(pointer), window, cx);
                     });
-                    if consumed {
-                        cx.stop_propagation();
-                    }
                 });
             },
         )
@@ -2358,11 +2338,9 @@ impl Workbench {
     }
 
     fn finish_pointer_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) {
-        if self.scrollbars.drag.is_some_and(|drag| drag.window_id == window_id) {
+        if let Some(drag) = self.scrollbars.drag.filter(|drag| drag.window_id == window_id) {
             self.scrollbars.drag = None;
-            self.hide_scrollbars(cx);
-            // The slider was painted active: repaint it in its hover or idle color even if the pointer stayed over the editor.
-            self.notify_editor_view(cx);
+            self.hide_scrollbars(drag.group, cx);
         }
         self.finish_minimap_drag(window_id, cx);
         self.finish_terminal_drag(window_id, cx);
@@ -2370,14 +2348,11 @@ impl Workbench {
 
     /// Start a new gesture after a window or part moved: an active drag cannot span the move's old window and group.
     pub(super) fn cancel_pointer_drags(&mut self, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        let scrollbar = self.scrollbars.drag.take().is_some();
-        let minimap = self.cancel_minimap_drag(now);
-        let terminal = self.terminal_view.scrollbar_drag.take().is_some();
-        if scrollbar {
-            self.hide_scrollbars(cx);
+        if let Some(drag) = self.scrollbars.drag.take() {
+            self.hide_scrollbars(drag.group, cx);
         }
-        if scrollbar || minimap || terminal {
+        self.cancel_minimap_drag(cx);
+        if self.terminal_view.scrollbar_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -2393,10 +2368,9 @@ impl Workbench {
         let minimap = self.cancel_minimap_drag_for_group(group, now);
         let terminal = self.cancel_terminal_scrollbar_drags_in(&terminals);
         if scrollbar {
-            self.hide_scrollbars(cx);
-        }
-        if scrollbar || minimap || terminal {
-            self.notify_editor_view(cx);
+            self.hide_scrollbars(group, cx);
+        } else if minimap || terminal {
+            self.notify_scrollbar_view(group, cx);
         }
     }
 
@@ -2425,8 +2399,7 @@ impl Workbench {
         };
         if !handled {
             self.scrollbars.drag = None;
-            self.hide_scrollbars(cx);
-            self.notify_editor_view(cx);
+            self.hide_scrollbars(drag.group, cx);
         }
     }
 
@@ -2441,11 +2414,11 @@ impl Workbench {
 
     /// scrollableElement.ts `setEdgeHover`: the edge gutter beside the vertical track reveals the scrollbars as the
     /// editor itself does, and keeps them while the pointer stays there.
-    pub(super) fn set_editor_edge_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_editor_edge_hover(&mut self, group: u32, hovered: bool, cx: &mut Context<Self>) {
         self.scrollbars.edge_hover = hovered;
         match hovered {
-            true => self.reveal_scrollbars(cx),
-            false => self.hide_scrollbars(cx),
+            true => self.reveal_scrollbars(group, cx),
+            false => self.hide_scrollbars(group, cx),
         }
     }
 
@@ -2925,7 +2898,9 @@ impl Workbench {
                 }
                 content = content.children(self.injected_text_elements(editor, index, &layout, &metrics, cx));
                 if render_control_characters {
-                    content = content.children(self.control_character_boxes(text, &layout, tab_size, char_width, rendered_len));
+                    // The window is at least as wide as any editor's text area, and the margin covers its left.
+                    let shown = scroll_left + shift - metrics.content_left()..scroll_left + shift + f32::from(window.viewport_size().width);
+                    content = content.children(control_characters::control_character_boxes(text, &layout, tab_size, char_width, rendered_len, shown));
                 }
                 // folding.css .inline-folded:after: an ellipsis 0.2em after the line's last char.
                 if collapsed == Some(true) && segment.last {
@@ -4318,10 +4293,8 @@ struct SliderDrag {
     state: Scrollbar,
 }
 
-/// The tracks a press reaches, every needed track's bounds for a quick press before the reveal frame, the vertical
-/// track's edge probe (edge_scrollbar.rs) and the sliders: a slider's hover is read from its hitbox, so the view draws
-/// again when that hover changes and not on every pointer move.
-type ScrollbarHitboxes = (Vec<(Hitbox, Bounds<Pixels>, Axis)>, Vec<(Bounds<Pixels>, Axis)>, Option<Hitbox>, Vec<(Axis, Hitbox)>);
+/// One track and slider per axis, plus the vertical track's edge probe (edge_scrollbar.rs).
+type ScrollbarHitboxes = ([Option<(Axis, Hitbox)>; 2], Option<Hitbox>, [Option<(Axis, Hitbox)>; 2]);
 
 /// tabs.css: the (focused, hovered) colors of a pill's action column, the active tab's while it is active.
 fn tab_action_overlay(active: bool, strokes: crate::theme::EditorTabStrokes) -> (Rgba, Rgba) {

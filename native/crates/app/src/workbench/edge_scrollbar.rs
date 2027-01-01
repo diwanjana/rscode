@@ -101,7 +101,7 @@ impl Workbench {
 
     fn set_target_edge_hover(&mut self, target: EdgeTarget, hovered: bool, cx: &mut Context<Self>) {
         match target {
-            EdgeTarget::Editor(_) | EdgeTarget::DiffOverview(_) => self.set_editor_edge_hover(hovered, cx),
+            EdgeTarget::Editor(group) | EdgeTarget::DiffOverview(group) => self.set_editor_edge_hover(group, hovered, cx),
             EdgeTarget::List(list) => self.set_list_edge_hover(list, hovered, cx),
             EdgeTarget::Terminal(id) => self.set_terminal_edge_hover(id, hovered, cx),
         }

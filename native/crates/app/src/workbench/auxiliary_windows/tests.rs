@@ -405,6 +405,45 @@ fn closing_another_window_or_part_keeps_the_main_editors_drag(cx: &mut TestAppCo
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The global pointer monitor still belongs to the editor window when the main window regains focus.
+#[gpui::test]
+fn releasing_an_auxiliary_scrollbar_or_minimap_repaints_its_window_after_focus_moves(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("release-after-focus", &["a.txt", "b.txt"], cx);
+    long_editor(&workbench, cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let part = workbench.read_with(cx, |workbench, _| workbench.auxiliary_windows.part_ids().next().unwrap());
+    let group = workbench.read_with(cx, |workbench, _| workbench.part_active_group(part).unwrap());
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _observer = cx.update(|_, cx| {
+        let root = handle.downcast::<super::AuxiliaryWindow>().unwrap().entity(cx).unwrap();
+        let notified = notified.clone();
+        cx.observe(&root, move |_, _| notified.set(true))
+    });
+    let mut editor_cx = VisualTestContext::from_window(handle, cx);
+    for minimap in [false, true] {
+        workbench.update(cx, |workbench, cx| workbench.window_activated(Some(part), cx));
+        cx.run_until_parked();
+        let end = if minimap {
+            start_minimap_drag(&workbench, group, &mut editor_cx)
+        } else {
+            start_scrollbar_drag(&workbench, group, &mut editor_cx)
+        };
+        workbench.update(cx, |workbench, cx| workbench.window_activated(None, cx));
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.part_of_group(workbench.editors.id), Some(MAIN_PART));
+            assert!(workbench.pointer_drag_active(handle.window_id()));
+        });
+        notified.set(false);
+        editor_cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        editor_cx.run_until_parked();
+        assert!(notified.get(), "the editor window must repaint the released slider (minimap = {minimap})");
+        assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(handle.window_id())));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Closing an editor window cancels the scrollbar drag in that window.
 #[gpui::test]
 fn closing_an_editor_window_cancels_its_drag(cx: &mut TestAppContext) {

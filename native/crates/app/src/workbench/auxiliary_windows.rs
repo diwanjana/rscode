@@ -48,6 +48,8 @@ struct AuxiliaryWindowState {
     part: u32,
     /// `None` until the window opens, after the update that made the part.
     handle: Option<WindowHandle<AuxiliaryWindow>>,
+    /// The root that drew this part. During a pointer event the window is borrowed, so its handle cannot read it.
+    drawn_in: Option<gpui::EntityId>,
     /// The window's screen bounds as last drawn, for the parts state.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Compact mode (auxiliaryEditorPart.ts `updateCompact`) and the part's active editor it last saw.
@@ -305,7 +307,7 @@ impl Workbench {
         let group = self.editors.add_group(false);
         let layout = PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.editor_groups.parked.push((part, layout));
-        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, drawn_in: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
         self.auxiliary_windows.active = Some(part);
         self.open_auxiliary_window(part, bounds, cx);
         group
@@ -454,6 +456,19 @@ impl Workbench {
         }
     }
 
+    /// Scrollbar and minimap events can outlive a change of focus. Invalidate the part that owns the gesture.
+    pub(super) fn notify_scrollbar_view(&self, group: u32, cx: &mut Context<Self>) {
+        let view = match self.part_of_group(group) {
+            Some(MAIN_PART) => self.part_views.get(&super::part_view::CachedPart::Grid(super::layout::Part::Editor)).map(|view| view.entity_id()),
+            Some(part) => self.auxiliary_windows.windows.iter().find(|state| state.part == part).and_then(|state| state.drawn_in),
+            None => None,
+        };
+        match view {
+            Some(view) => App::notify(cx, view),
+            None => cx.notify(),
+        }
+    }
+
     /// The part of `window` when it is one of this workbench's editor windows.
     pub(super) fn auxiliary_part_of_window(&self, window: &Window) -> Option<u32> {
         self.auxiliary_windows.part_of_window(window.window_handle())
@@ -478,7 +493,8 @@ impl Workbench {
     /// An editor window: the title bar, the part's groups and the status bar with the part's editor status
     /// (auxiliaryEditorPart.ts `create`), and the overlays while it is the active window.
     fn auxiliary_window_contents(&mut self, part: u32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = self.auxiliary_windows.windows.iter().find(|state| state.part == part) else { return div().into_any_element() };
+        let Some(state) = self.auxiliary_windows.windows.iter_mut().find(|state| state.part == part) else { return div().into_any_element() };
+        state.drawn_in = Some(window.current_view());
         state.bounds.set(window.bounds());
         let Some(group) = self.part_active_group(part) else { return div().into_any_element() };
         self.sync_editors(cx);
@@ -635,7 +651,7 @@ impl Workbench {
             let part = self.auxiliary_windows.last_part;
             let group = self.editors.add_group(false);
             self.editor_groups.parked.push((part, PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height))));
-            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, drawn_in: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
             self.activate_group(group);
             self.restore_part_state(part, &stored["state"]);
             self.set_compact(part, stored["compact"] == true);

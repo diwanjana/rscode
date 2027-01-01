@@ -669,10 +669,10 @@ fn a_drag_into_the_vertical_scrollbar_without_the_minimap_scrolls_right(cx: &mut
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[gpui::test]
-fn a_drag_below_a_comment_reply_editor_scrolls_it(cx: &mut TestAppContext) {
+/// A comment reply with its own scrollable code editor focused inside the file's view zone.
+fn editor_with_focused_reply<'a>(cx: &'a mut TestAppContext, name: &str) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext, PathBuf, u32) {
     let text: String = (1..=60).map(|line| format!("line {line}\n")).collect();
-    let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, "drag-scroll-embedded", &text);
+    let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, name, &text);
     let resource = exthost::scan::file_uri(&dir.join("a.txt"));
     let request = |method: &str, args: Vec<serde_json::Value>, cx: &mut VisualTestContext| {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_comments_request(method, &args, window, cx)));
@@ -696,6 +696,12 @@ fn a_drag_below_a_comment_reply_editor_scrolls_it(cx: &mut TestAppContext) {
         editor.model_id
     });
     cx.run_until_parked();
+    (workbench, cx, dir, reply_id)
+}
+
+#[gpui::test]
+fn a_drag_below_a_comment_reply_editor_scrolls_it(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, reply_id) = editor_with_focused_reply(cx, "drag-scroll-embedded");
     let bounds = cx.debug_bounds(Box::leak(format!("text-area-{reply_id}").into_boxed_str())).expect("the reply editor is drawn");
     let x = bounds.left() + px(60.);
     cx.simulate_mouse_down(point(x, bounds.top() + px(5.)), MouseButton::Left, gpui::Modifiers::none());
@@ -707,6 +713,58 @@ fn a_drag_below_a_comment_reply_editor_scrolls_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.top) > 0., "the reply editor scrolls");
     cx.simulate_mouse_up(point(x, bounds.bottom() + px(40.)), MouseButton::Left, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// minimap.ts `revealLineNumber` belongs to the code editor that drew the minimap, even inside a group with a reply.
+#[gpui::test]
+fn a_minimap_press_leaves_the_comment_reply_and_scrolls_the_file(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, reply) = editor_with_focused_reply(cx, "minimap-press-reply");
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.pane_editor().unwrap().model_id);
+    let minimap = cx.debug_bounds(format!("minimap-{model}").leak()).expect("the file's minimap");
+    let pointer = point(minimap.center().x, minimap.bottom() - px(3.));
+    cx.simulate_click(pointer, gpui::Modifiers::none());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.model_id, model);
+        assert!(editor.visible_lines(workbench.editors.viewport).contains(&(editor.view_line_count() - 1)), "the file's last line is visible");
+        assert_eq!(workbench.editors.editor_by_id(reply).unwrap().scroll.top, 0.);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The slider of the file's minimap takes the same focus as its track and keeps the file's viewport for the drag.
+#[gpui::test]
+fn a_minimap_drag_leaves_the_comment_reply_and_scrolls_the_file(cx: &mut TestAppContext) {
+    let (workbench, cx, dir, reply) = editor_with_focused_reply(cx, "minimap-drag-reply");
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.pane_editor().unwrap().model_id);
+    let start = cx.debug_bounds(format!("minimap-slider-{model}").leak()).expect("the file's slider").center();
+    let end = point(start.x, start.y + px(40.));
+    cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        assert_eq!(editor.model_id, model);
+        assert!(editor.scroll.top > 0.);
+        assert_eq!(workbench.editors.editor_by_id(reply).unwrap().scroll.top, 0.);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A pointer event can still reach the last frame between closing the file and painting the empty group.
+#[gpui::test]
+fn a_minimap_press_after_the_file_closes_is_ignored(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("minimap-closed", &["a.txt"], cx);
+    let model = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().model_id);
+    let minimap = cx.debug_bounds(format!("minimap-{model}").leak()).expect("the file's minimap");
+    workbench.update(cx, |workbench, _| workbench.editors.close(0));
+    cx.simulate_mouse_down(minimap.center(), MouseButton::Left, gpui::Modifiers::none());
+    let window = cx.update(|window, _| window.window_handle().window_id());
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.pointer_drag_active(window)));
+    cx.simulate_mouse_up(minimap.center(), MouseButton::Left, gpui::Modifiers::none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1221,6 +1279,37 @@ fn a_quick_press_on_a_revealed_scrollbar_starts_a_drag(cx: &mut TestAppContext) 
     assert!(workbench.read_with(cx, |workbench, _| workbench.scrollbars.shown), "the move reveals them");
     cx.simulate_mouse_down(track, MouseButton::Left, gpui::Modifiers::none());
     assert!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().scroll.top) > 0., "the press scrolls before the reveal frame paints");
+    cx.simulate_mouse_up(track, MouseButton::Left, gpui::Modifiers::none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The context view owns the dismissal, even if a hidden track has just been revealed.
+#[gpui::test]
+fn dismissing_a_context_menu_over_a_hidden_scrollbar_does_not_press_the_track(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("scrollbar-under-menu", &["a.txt"], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+        let edit = (Position::new(0, 0), Position::new(1, 11), text, false);
+        workbench.editors.active_mut().unwrap().execute_edits(vec![edit], None, crate::editor::EditReason::Unknown("test"));
+        workbench.show_editor_context_menu(0, 0., point(px(200.), px(100.)), window, cx);
+        workbench.scrollbars.set_shown(false, cx.background_executor().now());
+    });
+    cx.run_until_parked();
+    let track = workbench.update(cx, |workbench, cx| {
+        assert!(workbench.context_menu.is_some());
+        assert!(!workbench.scrollbars.shown);
+        assert!(workbench.editors.active().unwrap().vertical_scrollbar(workbench.editors.viewport).needed);
+        let bounds = workbench.text_area_bounds.get();
+        // The reveal and the down event arrive before the next paint. The menu still covers the entire editor.
+        workbench.scrollbars.set_shown(true, cx.background_executor().now());
+        point(px(bounds.right() - workbench.editors.viewport.vertical_scrollbar_width / 2.), px(bounds.bottom() - 40.))
+    });
+    cx.simulate_mouse_down(track, MouseButton::Left, gpui::Modifiers::none());
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.context_menu.is_none());
+        assert!(!workbench.scrollbar_drag_active());
+        assert_eq!(workbench.editors.active().unwrap().scroll.top, 0.);
+    });
     cx.simulate_mouse_up(track, MouseButton::Left, gpui::Modifiers::none());
     std::fs::remove_dir_all(dir).unwrap();
 }

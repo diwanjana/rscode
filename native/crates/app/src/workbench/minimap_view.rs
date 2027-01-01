@@ -54,8 +54,6 @@ pub(super) struct Minimap {
     lines: RefCell<Option<RenderedLines>>,
     /// Replaced images, dropped from the sprite atlas at the next paint.
     stale: Rc<RefCell<Vec<Arc<RenderImage>>>>,
-    /// Window y of the active group's minimap, recorded at paint, to turn a press into a minimap row.
-    pub(super) top: Rc<Cell<f32>>,
     mouse_over: bool,
     /// `slider-scrolling`: shown for 500ms after the scroll top changes.
     scrolling: Option<Task<()>>,
@@ -336,9 +334,10 @@ impl Workbench {
         let (slider, slider_hover, slider_active) = (slider_color("minimapSlider.background"), slider_color("minimapSlider.hoverBackground"), slider_color("minimapSlider.activeBackground"));
         let shadow = editor.scroll.left + viewport.width < editor.scroll_width(viewport);
         let stale = self.minimap.stale.clone();
-        let top = self.minimap.top.clone();
+        // The canvas starts at the top of this code editor. Keep its bounds across group and view zone focus changes.
+        let area = self.text_area_bounds.clone();
         let lines = canvas(
-            move |bounds, _, _| top.set(f32::from(bounds.top())),
+            |_, _, _| {},
             move |bounds, _, window, _| {
                 for image in stale.borrow_mut().drain(..) {
                     window.drop_image(image).expect("dropping a sprite cannot fail");
@@ -378,8 +377,7 @@ impl Workbench {
                     MouseButton::Left,
                     cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        workbench.focus_group_for_press(group, window, cx);
-                        workbench.start_minimap_drag(group, f32::from(event.position.y), layout, window, cx);
+                        workbench.start_minimap_drag(model_id, f32::from(event.position.y), layout, window, cx);
                     }),
                 )
             });
@@ -402,15 +400,33 @@ impl Workbench {
                     minimap
                         .cursor_default()
                         .block_mouse_except_scroll()
+                        // mouseTarget.ts `_hitTestMinimap` precedes view zones. The blocking hitbox skips the text
+                        // area's own focus listener, so focus the painted editor before its slider, track or menu.
+                        .capture_any_mouse_down(cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                            if !matches!(event.button, MouseButton::Left | MouseButton::Right) {
+                                return;
+                            }
+                            if workbench.editors.group_active(group).is_none_or(|(pane, _)| pane.model_id != model_id) {
+                                return cx.stop_propagation();
+                            }
+                            workbench.focus_group_for_press(group, window, cx);
+                            if workbench.editors.id != group {
+                                return cx.stop_propagation();
+                            }
+                            if workbench.editors.focused_zone_editor().is_some() || !workbench.editor_focus.is_focused(window) {
+                                workbench.focus_code_editor(model_id, window, cx);
+                            }
+                        }))
                         .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| {
                             workbench.minimap.mouse_over = *hovered;
                             workbench.minimap_mouse_over_changed(group, cx);
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                                workbench.focus_group_for_press(group, window, cx);
-                                workbench.press_minimap(group, f32::from(event.position.y), info, pixel_ratio, layout, sampling.as_deref(), cx);
+                            cx.listener(move |workbench, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let offset = f32::from(event.position.y) - area.get().top();
+                                workbench.press_minimap(model_id, offset, info, pixel_ratio, layout, sampling.as_deref(), cx);
                             }),
                         )
                         .on_mouse_down(
@@ -641,14 +657,10 @@ impl Workbench {
     }
 
     /// A press off the slider: `revealLineNumber` of the line under the pointer.
-    fn press_minimap(&mut self, group: u32, pointer: f32, info: MinimapLayoutInfo, pixel_ratio: f64, layout: MinimapLayout, sampling: Option<&MinimapSampling>, cx: &mut Context<Self>) {
-        if group != self.editors.id {
-            return;
-        }
-        let offset = (pointer - self.minimap.top.get()) as f64;
-        let line_index = (offset * pixel_ratio / info.line_height).floor() as usize;
-        let viewport = self.editors.viewport;
-        let editor = self.editors.active_mut().expect("the minimap shows only with an editor open");
+    fn press_minimap(&mut self, model_id: u32, offset: f32, info: MinimapLayoutInfo, pixel_ratio: f64, layout: MinimapLayout, sampling: Option<&MinimapSampling>, cx: &mut Context<Self>) {
+        let line_index = (offset as f64 * pixel_ratio / info.line_height).floor() as usize;
+        let viewport = self.code_editor_viewport(model_id);
+        let Some(editor) = self.editors.code_editor_mut(model_id) else { return };
         let line_count = sampling.map_or(editor.view_line_count(), |sampling| sampling.lines.len());
         let line = (line_index + layout.start_line_number).saturating_sub(layout.top_padding_line_count).min(line_count).max(1);
         editor.reveal_view_line_centered(sampled_view_line(sampling, line) - 1, viewport);
@@ -663,7 +675,7 @@ impl Workbench {
         if autohides {
             self.minimap.autohide.set(self.minimap.mouse_over, now, AUTOHIDE_TRANSITION);
         }
-        cx.notify();
+        self.notify_scrollbar_view(group, cx);
     }
 
     pub(super) fn minimap_drag_active(&self, window_id: gpui::WindowId) -> bool {
@@ -678,12 +690,10 @@ impl Workbench {
 
     /// Ends the minimap slider drag on mouse up, wherever the pointer is and whichever editor draws.
     pub(super) fn finish_minimap_drag(&mut self, window_id: gpui::WindowId, cx: &mut Context<Self>) -> bool {
-        if !self.minimap.drag.is_some_and(|drag| drag.window_id == window_id) {
-            return false;
-        }
+        let Some(drag) = self.minimap.drag.filter(|drag| drag.window_id == window_id) else { return false };
         self.minimap.drag = None;
         self.minimap.update_slider(cx.background_executor().now());
-        cx.notify();
+        self.notify_scrollbar_view(drag.group, cx);
         true
     }
 
@@ -698,23 +708,19 @@ impl Workbench {
     }
 
     /// Drop a minimap drag whose window or part went without a pointer release.
-    pub(super) fn cancel_minimap_drag(&mut self, now: Instant) -> bool {
-        if self.minimap.drag.take().is_none() {
-            return false;
+    pub(super) fn cancel_minimap_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.minimap.drag {
+            self.finish_minimap_drag(drag.window_id, cx);
         }
-        self.minimap.update_slider(now);
-        true
     }
 
-    fn start_minimap_drag(&mut self, group: u32, pointer: f32, layout: MinimapLayout, window: &Window, cx: &mut Context<Self>) {
-        if group != self.editors.id && self.editors.group(group).is_none() {
-            return;
-        }
-        let Some((model_id, scroll_top)) = self.editors.group_active(group).map(|(editor, _)| (editor.model_id, editor.scroll.top)) else { return };
+    fn start_minimap_drag(&mut self, model_id: u32, pointer: f32, layout: MinimapLayout, window: &Window, cx: &mut Context<Self>) {
+        let group = self.editors.id;
+        let Some(scroll_top) = self.editors.editor_by_id(model_id).map(|editor| editor.scroll.top) else { return };
         let window_id = window.window_handle().window_id();
         self.minimap.drag = Some(MinimapDrag { window_id, group, model_id, pointer, layout, scroll_top });
         self.minimap.update_slider(cx.background_executor().now());
-        cx.notify();
+        self.notify_scrollbar_view(group, cx);
     }
 
     /// `handlePointerMove`: the slider follows the pointer; back where it was pressed, the editor's scroll is back too.
@@ -725,9 +731,7 @@ impl Workbench {
             false => false,
         };
         if !handled {
-            self.minimap.drag = None;
-            self.minimap.update_slider(cx.background_executor().now());
-            cx.notify();
+            self.finish_minimap_drag(drag.window_id, cx);
         }
     }
 
@@ -749,6 +753,7 @@ impl Workbench {
             return;
         }
         self.minimap.scroll_top = editor.scroll.top;
+        let group = self.editors.id;
         if self.minimap_settings(editor).autohide == Autohide::Scroll {
             self.minimap.autohide.set(true, cx.background_executor().now(), AUTOHIDE_TRANSITION);
             self.minimap.active = Some(cx.spawn(async move |workbench, cx| {
@@ -761,7 +766,7 @@ impl Workbench {
                         }
                         workbench.minimap.active = None;
                         workbench.minimap.autohide.set(false, cx.background_executor().now(), AUTOHIDE_TRANSITION);
-                        cx.notify();
+                        workbench.notify_scrollbar_view(group, cx);
                         true
                     });
                     if !matches!(hidden, Ok(false)) {
@@ -776,7 +781,7 @@ impl Workbench {
                 .update(cx, |workbench, cx| {
                     workbench.minimap.scrolling = None;
                     workbench.minimap.update_slider(cx.background_executor().now());
-                    cx.notify();
+                    workbench.notify_scrollbar_view(group, cx);
                 })
                 .ok();
         }));

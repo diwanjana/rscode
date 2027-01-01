@@ -114,15 +114,18 @@ impl Workbench {
         }
     }
 
-    /// Ends a terminal scrollbar drag whose terminal is no longer painted in any editor group or the visible panel.
+    /// A visible terminal editor may have moved to another window via `$moveTab` or a group merge. Only the
+    /// window where the press landed can still own the pointer (globalPointerMoveMonitor.ts).
     pub(super) fn cancel_hidden_terminal_scrollbar_drag(&mut self) -> bool {
         let Some(drag) = self.terminal_view.scrollbar_drag else { return false };
         let id = drag.id;
         let visible = if self.terminal_view.editor_instances.contains(&id) {
-            self.editors
-                .group_ids_mru()
-                .into_iter()
-                .any(|group| self.editors.group_active_tab(group).and_then(super::terminal_editor::terminal_editor_id) == Some(id))
+            self.editors.group_ids_mru().into_iter().any(|group| {
+                self.editors.group_active_tab(group).and_then(super::terminal_editor::terminal_editor_id) == Some(id)
+                    && self.group_window(group).is_some_and(|window| window.window_id() == drag.window_id)
+            })
+        } else if self.testing_view.results_terminal.as_ref().is_some_and(|(terminal, _)| *terminal == id) {
+            self.results_terminal_visible()
         } else {
             self.terminal_view_visible()
                 && self.terminal_view.groups.get(self.terminal_view.active_group).is_some_and(|group| group.instances.contains(&id))
